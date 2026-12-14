@@ -2136,7 +2136,7 @@ collect_derp() {
     local def code sel v6
     local -a args=()
     step '自建 DERP 中继'
-    note 'derper 在本机编译（与 Tailscale 同版本），需要访问 GOPROXY。'
+    note 'derper 在本机编译（与 Tailscale 同版本），需要下载 Go 与 Go 模块。'
 
     sub 'Go 编译环境'
     GO_SRC=online; GO_BASE=""; GO_LOCAL=""; KEEP_GO=0
@@ -2162,14 +2162,17 @@ collect_derp() {
             done
             ;;
     esac
-    choose_key sel 'Go 模块代理 GOPROXY（模块均经 Go 官方校验数据库校验）：' official \
-        official  'https://proxy.golang.org（Go 官方）' \
-        goproxycn 'https://goproxy.cn（第三方）' \
-        goproxyio 'https://goproxy.io（第三方）' \
-        custom    '自定义'
+    note 'Go 模块（编译 derper 需要的依赖）的下载方式；无论选哪种，模块都经 Go 官方校验数据库校验。'
+    choose_key sel 'Go 模块下载方式（GOPROXY）：' official \
+        official  '默认：proxy.golang.org（Go 官方，不做任何设置时 Go 就用它）' \
+        direct    '不经代理：直接从各依赖的源码仓库下载（需要 git，较慢）' \
+        goproxycn '经 https://goproxy.cn 下载（第三方，中国大陆可用）' \
+        goproxyio '经 https://goproxy.io 下载（第三方）' \
+        custom    '自定义代理地址'
     GO_SUMDB=sum.golang.org
     case $sel in
         official)  GOPROXY_URL='https://proxy.golang.org,direct' ;;
+        direct)    GOPROXY_URL=direct ;;
         goproxycn) GOPROXY_URL='https://goproxy.cn,direct'; GO_SUMDB=sum.golang.google.cn ;;
         goproxyio) GOPROXY_URL='https://goproxy.io,direct'; GO_SUMDB=sum.golang.google.cn ;;
         custom)
@@ -2270,7 +2273,8 @@ show_summary() {
     fi
     if (( WANT_DERP )); then
         sub 'DERP'
-        printf '  derper：本机编译；%s；GOPROXY %s；GOSUMDB %s\n' "$go_desc" "$GOPROXY_URL" "$GO_SUMDB"
+        printf '  derper：本机编译；%s；Go 模块：%s；校验数据库 %s\n' "$go_desc" \
+            "$( if [[ $GOPROXY_URL == direct ]]; then printf '不经代理（direct）'; else printf 'GOPROXY %s' "$GOPROXY_URL"; fi )" "$GO_SUMDB"
         printf '  HTTPS：TCP %s；STUN：UDP %s；IPv6：%s；证书：%s 天\n' "$DERP_PORT" "$STUN_PORT" \
             "$( if [[ $DERP_IPV6 == none ]]; then printf '不使用'; else printf '%s' "$DERP_IPV6"; fi )" "$DERP_CERT_DAYS"
         printf '  RegionID %s / %s / %s；只用自建：%s\n' "$DERP_REGION_ID" "$DERP_REGION_CODE" "$DERP_REGION_NAME" "$(yn "$DERP_OMIT")"
@@ -2520,7 +2524,7 @@ build_derper() {
             continue
         fi
         if yesno '编译失败，重试？' y; then continue; fi
-        die 'derper 编译失败，请检查 GOPROXY 是否可访问。'
+        die 'derper 编译失败，请检查 Go 模块下载方式（GOPROXY）是否可访问；中国大陆服务器可改选 goproxy.cn。'
     done
     [[ -x $WORK/derp/derper ]] || die '未找到编译生成的 derper。'
     py elf-arch "$WORK/derp/derper" "$ARCH"
@@ -2528,6 +2532,11 @@ build_derper() {
 
 stage_derp() {
     prepare_go
+    # 不经代理（direct）时，Go 直接从源码仓库拉取依赖，需要 git
+    if [[ $GOPROXY_URL == direct ]] && ! command -v git >/dev/null 2>&1; then
+        note '安装 git（不经代理下载 Go 模块需要）'
+        apt_install git || die 'git 安装失败（见上方 apt 输出）。'
+    fi
     build_derper
     make_derp_cert "$WORK/derp/cert"
     ok 'derper 程序与自签证书已准备好'
