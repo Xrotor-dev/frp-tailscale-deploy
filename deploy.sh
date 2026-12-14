@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # deploy.sh
-#   frp（XTCP 点对点 + STCP 中转备用）+ Tailscale（Peer Relay / 自建 DERP）交互式一键部署
+#   frp（P2P 打洞 / 经 VPS 中转，部署时选择）+ Tailscale（Peer Relay / 自建 DERP）交互式一键部署
 #
 #   适用系统：Debian 12 / Debian 13，amd64 / arm64，由 systemd 管理
 #   运行方式：以 root 身份在交互式 SSH 终端中执行
@@ -14,9 +14,12 @@
 # =============================================================================
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-EXPORT_ROOT=/root/deploy-export
 LOCK_FILE=/run/lock/deploy-frp-tailscale.lock
 TS_MIN_RELAY=1.86.0
+# 导出目录为 /root/<项目名称>；目录内的标记文件表示由本脚本创建，重新部署时可以覆盖
+EXPORT_MARK=.deploy-export
+# 客户端安装脚本会用到的官方安装包（部署时取得其 SHA256，写入安装脚本供下载后校验）
+CLIENT_ASSETS=(windows_amd64.zip windows_arm64.zip linux_amd64.tar.gz linux_arm64.tar.gz linux_arm_hf.tar.gz linux_arm.tar.gz)
 
 # ---------------------------------------------------------------- 全局状态 ----
 WORK=""; HELPER=""
@@ -26,17 +29,18 @@ FW_LINES=(); CLAIMED=()
 APT_OPTS=(-o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 APT_UPDATED=0
 ARCH=""; CODENAME=""; OS_NAME=""; SERVER_IP=""
+PROJECT=""; EXPORT_ROOT=""
 CURRENT_HOST=""; NEW_HOST=""; CHANGE_HOST=0; PRESERVE_CLOUD=0
 WANT_FRP=0; WANT_TS=0; WANT_DERP=0
 DONE_FRP=0; DONE_TS=0; DONE_DERP=0; EXPORTED=0
 OFF_FRP_LINUX=(); OFF_FRP_WIN=(); OFF_TS=(); OFF_GO=()
-SSH_PORTS_SHOW=""
 
 # frp（FRP_DL：在线下载来源 github / nju / ghfast / ghproxy / custom）
+# FRP_MODE：fallback = P2P 打洞优先，打不通改走 VPS 中转；stcp = 强制经 VPS 中转
 FRP_SRC=""; FRP_DL=""; GH_PREFIX=""; FRP_LOCAL=""; FRP_VERSION=""; FRP_TGZ=""
-FRP_WIN_SRC=none; FRP_WIN_LOCAL=""; FRP_WIN_VERSION=""; FRP_WIN_ARCH=amd64
+FRP_WIN_SRC=download; FRP_WIN_LOCAL=""; FRP_WIN_VERSION=""; FRP_WIN_ARCH=amd64; declare -A CLIENT_SHA=()
 FRPS_PORT=0; FRP_WEB=0; FRP_WEB_PORT=0; FRP_WEB_USER=""; FRP_WEB_PASSWORD=""
-FRP_TARGET_PORT=0; FRP_VISITOR_PORT=0; FRP_MODE=fallback; FRP_FALLBACK=1; FRP_TIMEOUT=10000
+FRP_TARGET_PORT=0; FRP_VISITOR_PORT=0; FRP_MODE=fallback; FRP_TIMEOUT=10000
 FRP_PROTOCOL=quic; FRP_KEEP=1; FRP_STUN=""; FRP_CERT_DAYS=3650
 FRP_TOKEN=""; FRP_XTCP_KEY=""; FRP_STCP_KEY=""
 
@@ -201,19 +205,19 @@ port_busy() {
     [[ -n $out && $out != *'"frps"'* && $out != *'"derper"'* && $out != *'"tailscaled"'* ]]
 }
 
-# ask_port 变量名 用途 默认值 协议 范围(open|suggest|windows)
+# ask_port 变量名 用途 默认值 协议 范围(open|suggest|client)
 ask_port() {
     local __dest=$1 __label=$2 __default=$3 __proto=$4 __scope=$5
     local __hint __v
     case $__scope in
         open)    __hint="${__proto}，需在主机商防火墙/安全组放行" ;;
         suggest) __hint="${__proto}，建议在主机商防火墙/安全组放行" ;;
-        windows) __hint="${__proto}，Windows 本机端口，无需放行" ;;
+        client)  __hint="${__proto}，客户端电脑的本机端口，无需放行" ;;
         *) die '内部错误：未知的端口类型。' ;;
     esac
     while :; do
         ask_int __v "$__label（$__hint）" "$__default" 1 65535
-        if [[ $__scope != windows ]]; then
+        if [[ $__scope != client ]]; then
             if port_claimed "$__proto" "$__v"; then
                 warn "${__proto} ${__v} 已分配给其它服务。"
                 continue
@@ -247,14 +251,9 @@ firewall_text() {
     done
     if (( WANT_DERP )); then
         printf '  %-6s %-7s %s\n' 'ICMP' '-' '必须：DERP 需要（入站与出站）'
-    else
-        printf '  %-6s %-7s %s\n' 'ICMP' '-' '建议：允许 ping'
-    fi
-    if [[ -n $SSH_PORTS_SHOW ]]; then
-        printf '  %-6s %-7s %s\n' 'TCP' "$SSH_PORTS_SHOW" '已有：SSH（保留现有规则）'
     fi
     if (( WANT_FRP )); then
-        printf '  TARGET / VISITOR 为 Windows 本机端口，无需放行。\n'
+        printf '  TARGET / VISITOR 的端口是客户端电脑的本机端口，无需放行。\n'
     fi
     if (( WANT_DERP )) && [[ $DERP_IPV6 != none ]]; then
         printf '  DERP 的端口与 ICMP 需同时放行 IPv6（%s）。\n' "$DERP_IPV6"
@@ -453,7 +452,7 @@ set_frp_dl() {
         custom)
             while :; do
                 ask GH_PREFIX '加速前缀（https:// 开头、/ 结尾，会拼接在 https://github.com/... 前面）' ''
-                if [[ $GH_PREFIX =~ ^https://[^[:space:]]+/$ ]]; then break; fi
+                if [[ $GH_PREFIX =~ ^https://[^[:space:]\'\"\\\`\$]+/$ ]]; then break; fi
                 warn '格式不正确，例如 https://加速域名/'
             done
             ;;
@@ -484,7 +483,13 @@ frp_asset_url() {
 
 frp_latest_version() {
     local v="" dir=$WORK/frp
-    if fetch 'https://api.github.com/repos/fatedier/frp/releases/latest' "$dir/latest.json" quiet 2>/dev/null; then
+    # github.com/…/releases/latest 跳转到 …/releases/tag/v<版本>，不占用 api.github.com 的访问次数限制
+    v=$(curl -fsS -I -L -o /dev/null -w '%{url_effective}' --connect-timeout 15 --max-time 30 \
+            --proto '=https' --proto-redir '=https' -A 'deploy.sh' \
+            "${GH_PREFIX}https://github.com/fatedier/frp/releases/latest" 2>/dev/null || true)
+    v=${v##*/tag/}; v=${v#v}
+    if [[ ! $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        && fetch 'https://api.github.com/repos/fatedier/frp/releases/latest' "$dir/latest.json" quiet 2>/dev/null; then
         v=$(py gh-tag "$dir/latest.json" 2>/dev/null || true)
         v=${v#v}
     fi
@@ -515,6 +520,43 @@ frp_download() {
     verify_sha256 "$out" "$want"
 }
 
+# 客户端安装脚本的下载地址（目录，以 / 结尾），依次尝试：所选来源在前，最后是 GitHub 官方
+frp_client_bases() {
+    local gh="https://github.com/fatedier/frp/releases/download/v$FRP_VERSION/"
+    case $FRP_DL in
+        nju)    printf '%s/v%s/\n' "$FRP_NJU" "$FRP_VERSION" ;;
+        github) ;;
+        *)      printf '%s%s\n' "$GH_PREFIX" "$gh" ;;
+    esac
+    printf '%s\n' "$gh"
+}
+
+# 客户端安装包的官方 SHA256：优先取 api.github.com 公布的 digest，其次取官方校验文件
+load_client_sha() {
+    local a asset v json="$WORK/frp-release-v${FRP_VERSION}.json" sums="$WORK/frp_sha256_checksums.txt"
+    if [[ ! -s $json ]]; then
+        fetch "https://api.github.com/repos/fatedier/frp/releases/tags/v$FRP_VERSION" "$json" quiet 2>/dev/null || rm -f "$json"
+    fi
+    for a in "${CLIENT_ASSETS[@]}"; do
+        asset="frp_${FRP_VERSION}_$a"; v=""
+        if [[ -s $json ]]; then v=$(py gh-digest "$json" "$asset" 2>/dev/null || true); fi
+        if [[ -z $v && ! -s $sums ]]; then
+            fetch "$(frp_asset_url "$FRP_VERSION" frp_sha256_checksums.txt)" "$sums" quiet 2>/dev/null \
+                || fetch "https://github.com/fatedier/frp/releases/download/v$FRP_VERSION/frp_sha256_checksums.txt" "$sums" quiet 2>/dev/null \
+                || rm -f "$sums"
+        fi
+        if [[ -z $v && -s $sums ]]; then v=$(py checksum-get "$sums" "$asset" 2>/dev/null || true); fi
+        CLIENT_SHA[${a%%.*}]=$v
+    done
+    if [[ -n ${CLIENT_SHA[windows_amd64]} && -n ${CLIENT_SHA[linux_amd64]} ]]; then
+        ok '已取得客户端安装包的官方 SHA256'
+        return 0
+    fi
+    warn "无法取得 frp $FRP_VERSION 客户端安装包的官方 SHA256（api.github.com 与校验文件都无法访问）。"
+    warn '客户端将无法自动下载 frpc，需手动把同版本的 frpc.exe / frpc 放入客户端目录后再安装。'
+    yesno '仍然继续？' y || die '已停止，系统未修改。'
+}
+
 check_version() {
     local out
     out=$(timeout 15 "$1" -v 2>/dev/null || true)
@@ -543,7 +585,7 @@ py() { python3 "$HELPER" "$@"; }
 make_helper() {
     HELPER="$WORK/helper.py"
     cat > "$HELPER" <<'PY'
-import sys, re, json, tarfile, zipfile, pathlib, ipaddress, hashlib, base64, shutil
+import sys, re, json, tarfile, zipfile, pathlib, ipaddress, hashlib, base64, shutil, shlex
 
 P = pathlib.Path
 MAX_FILE = 512 * 1024 * 1024
@@ -697,70 +739,30 @@ def elf_arch(path, arch):
 
 
 # ---------- frp 配置 ----------
-TARGET_DOC = '''frp Windows 客户端 —— 被访问端（TARGET）
-==============================================
-
-作用：把本机 TCP {target_port} 端口（例如远程桌面 3389）提供给访问端（VISITOR）。
-服务器：{ip}:{frps_port}（TLS 加密）
-连接方式：{mode}
-
-安装步骤：
-1. 本目录中的 frpc.exe、frpc.toml、ca.crt、run.bat、uninstall.bat、install-task.ps1 须放在同一文件夹，
-   建议放在固定位置，例如 C:\\frpc\\{label}。
-2. 双击 run.bat，在授权窗口中选择「是」。
-   将创建开机自启计划任务「{task}」，并在后台启动 frpc。
-3. 移动文件夹或替换 frpc.toml / ca.crt 后，需重新运行 run.bat。
-
-卸载：双击 uninstall.bat（删除计划任务并结束 frpc），然后删除文件夹。
-
-注意事项：
-- frpc.toml 内含认证密钥，请勿公开或上传到网上。
-- 杀毒软件（含 Windows Defender）可能误删 frpc.exe，必要时为该文件夹添加排除项。
-- Windows 本机端口无需放行；服务器需放行 TCP {frps_port}。
-{exe_note}'''
-
-VISITOR_DOC = '''frp Windows 客户端 —— 访问端（VISITOR）
-==============================================
-
-作用：在本机监听 127.0.0.1:{visitor_port}，转发到被访问端电脑的 TCP {target_port} 端口。
-例如远程桌面：运行 mstsc，「计算机」填写 127.0.0.1:{visitor_port}。
-服务器：{ip}:{frps_port}（TLS 加密）
-连接方式：{mode}
-
-安装步骤：
-1. 本目录中的 frpc.exe、frpc.toml、ca.crt、run.bat、uninstall.bat、install-task.ps1 须放在同一文件夹，
-   建议放在固定位置，例如 C:\\frpc\\{label}。
-2. 双击 run.bat，在授权窗口中选择「是」。
-   将创建开机自启计划任务「{task}」，并在后台启动 frpc。
-3. 移动文件夹或替换 frpc.toml / ca.crt 后，需重新运行 run.bat。
-
-卸载：双击 uninstall.bat（删除计划任务并结束 frpc），然后删除文件夹。
-
-注意事项：
-- frpc.toml 内含访问密钥，请勿公开或上传到网上。
-- 杀毒软件（含 Windows Defender）可能误删 frpc.exe，必要时为该文件夹添加排除项。
-- 127.0.0.1:{visitor_port} 仅本机可用，无需放行；服务器需放行 TCP {frps_port}。
-- 首次连接需数秒建立点对点通道。
-{exe_note}'''
-
 RUN_BAT = r'''@echo off
-rem Double-click to install the frpc autostart task. Administrator rights will be requested.
+rem Install / update frpc: downloads frpc.exe (same version as the server, SHA256 checked) and creates the autostart task. Administrator rights will be requested.
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-task.ps1"
 '''
 
 UNINSTALL_BAT = r'''@echo off
-rem Double-click to remove the frpc autostart task and stop frpc started from this folder. Administrator rights will be requested.
+rem Remove the frpc autostart task and stop frpc started from this folder. Administrator rights will be requested.
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-task.ps1" -Uninstall
 '''
 
-INSTALL_PS1 = r'''# frpc 开机自启计划任务的安装 / 卸载脚本（由 deploy.sh 生成）
-#   run.bat        安装：创建计划任务，以 LocalService（本地服务）身份运行本目录下的 frpc.exe，开机即启动
+# @键@ 占位符由 fill() 替换为已加引号的值
+INSTALL_PS1 = r'''# frpc 安装 / 卸载脚本（Windows，由 deploy.sh 生成）
+#   run.bat        安装或更新：下载与服务端同版本的 frpc.exe（校验官方 SHA256；本目录已有同版本时跳过），
+#                  创建开机自启计划任务，以 LocalService（本地服务）身份在后台运行
 #   uninstall.bat  卸载：删除计划任务，并结束从本目录启动的 frpc
 param([switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
 $TaskName = @TASK_NAME@
 $TaskDesc = @TASK_DESC@
+$Version  = @VERSION@
+$Sha256   = @{ 'amd64' = @SHA_AMD64@; 'arm64' = @SHA_ARM64@ }
+# 下载地址，依次尝试（部署时选择的来源在前，最后是 GitHub 官方）
+$Bases    = @(@BASES@)
 $Marker   = '由 deploy.sh 创建'
 
 function Wait-Close([int]$Code) {
@@ -783,8 +785,32 @@ if (-not $current.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrato
     exit 0
 }
 
-$dir = Split-Path -Parent $PSCommandPath
-$exe = Join-Path $dir 'frpc.exe'
+$Dir    = Split-Path -Parent $PSCommandPath
+$Exe    = Join-Path $Dir 'frpc.exe'
+$NewExe = Join-Path $Dir 'frpc-new.exe'
+
+# 运行外部程序，返回退出码与输出（不因其写入 stderr 而中断）
+function Invoke-Quiet([string]$Path, [string[]]$Arguments) {
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Path @Arguments 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } catch {
+        $out = $_.Exception.Message
+        $code = 1
+    } finally {
+        $ErrorActionPreference = $saved
+    }
+    return @{ Code = $code; Output = ([string]$out).Trim() }
+}
+
+function Get-ExeVersion([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $r = Invoke-Quiet $Path @('-v')
+    if ($r.Code -ne 0) { return '' }
+    return $r.Output
+}
 
 # 删除本脚本创建的计划任务，并结束从本目录启动的 frpc；返回是否找到计划任务
 function Remove-FrpcTask {
@@ -794,54 +820,118 @@ function Remove-FrpcTask {
         Stop-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
     }
-    Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
     return ($null -ne $old)
 }
 
-if ($Uninstall) {
-    try {
-        if (Remove-FrpcTask) {
-            Write-Host ('已删除计划任务：' + $TaskName) -ForegroundColor Green
-        } else {
-            Write-Host ('没有找到计划任务「' + $TaskName + '」。')
-        }
-        Write-Host '已结束从本目录启动的 frpc，现在可以删除本文件夹。'
-        Wait-Close 0
-    } catch {
-        Write-Host ('卸载失败：' + $_.Exception.Message) -ForegroundColor Red
-        Wait-Close 1
+# 下载 frpc.exe 到 frpc-new.exe，并校验 SHA256 与版本
+function Save-Frpc {
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    switch ($arch) {
+        'AMD64' { $a = 'amd64' }
+        'ARM64' { $a = 'arm64' }
+        default { throw ('不支持的 CPU 架构：' + $arch + '（frp 只提供 Windows x64 / ARM64 版本）') }
     }
+    $name = 'frp_{0}_windows_{1}' -f $Version, $a
+    $want = [string]$Sha256[$a]
+    if ($want -notmatch '^[0-9a-f]{64}$') {
+        throw ('部署时未取得 ' + $name + '.zip 的官方 SHA256，无法自动下载。请手动下载该文件，把其中的 frpc.exe 放到本目录后重新运行 run.bat。')
+    }
+    $zip  = Join-Path $Dir ($name + '.zip.part')
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+
+    while ($true) {
+        $ok = $false
+        foreach ($base in $Bases) {
+            $url = $base + $name + '.zip'
+            Write-Host ('下载：' + $url)
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            $done = $false
+            $saved = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                if (Test-Path -LiteralPath $curl -PathType Leaf) {
+                    # 内容由下方的 SHA256 保证完整与未被篡改；--ssl-no-revoke 避免证书吊销服务器不可达时失败
+                    & $curl -fL --retry 2 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60 --ssl-no-revoke --proto '=https' --proto-redir '=https' -o $zip $url
+                    $done = ($LASTEXITCODE -eq 0)
+                } else {
+                    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                    $ProgressPreference = 'SilentlyContinue'
+                    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+                    $done = $true
+                }
+            } catch {
+                Write-Host $_.Exception.Message -ForegroundColor Yellow
+            } finally {
+                $ErrorActionPreference = $saved
+            }
+            if ($done -and (Test-Path -LiteralPath $zip -PathType Leaf)) {
+                $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+                if ($got -eq $want) { $ok = $true; break }
+                Write-Host 'SHA256 校验失败（下载不完整或文件被篡改），已丢弃。' -ForegroundColor Red
+            } else {
+                Write-Host '下载失败。' -ForegroundColor Yellow
+            }
+        }
+        if ($ok) { break }
+        Write-Host '所有下载地址都失败了，请检查本机网络。' -ForegroundColor Red
+        $reply = Read-Host '重试下载？[Y/n]'
+        if ($reply -match '^\s*[nN]') {
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            throw '已取消下载。'
+        }
+    }
+    Write-Host 'SHA256 校验通过。' -ForegroundColor Green
+
+    Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
+    Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+    $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $entry = $z.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq ($name + '/frpc.exe') } | Select-Object -First 1
+        if ($null -eq $entry) { throw '压缩包中没有 frpc.exe。' }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $NewExe, $true)
+    } finally {
+        $z.Dispose()
+    }
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+    if (-not (Test-Path -LiteralPath $NewExe -PathType Leaf)) {
+        throw 'frpc.exe 解压后消失，可能被杀毒软件（含 Windows Defender）删除，请为本文件夹添加排除项后重试。'
+    }
+    $v = Get-ExeVersion $NewExe
+    if ($v -ne $Version) { throw ('下载的 frpc 版本（' + $v + '）与预期的 ' + $Version + ' 不一致。') }
 }
 
-try {
-    foreach ($name in @('frpc.exe', 'frpc.toml', 'ca.crt')) {
-        $path = Join-Path $dir $name
+function Install-Frpc {
+    foreach ($name in @('frpc.toml', 'ca.crt')) {
+        $path = Join-Path $Dir $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw ('缺少文件：' + $path) }
+    }
+    $candidate = $Exe
+    if ((Get-ExeVersion $Exe) -eq $Version) {
+        Write-Host ('本目录已有 frpc ' + $Version + '，跳过下载。')
+    } else {
+        Save-Frpc
+        $candidate = $NewExe
     }
 
     # 校验配置（frpc.toml 中的 ./ca.crt 以本目录为准）
-    Push-Location -LiteralPath $dir
-    $savedPref = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $verifyOutput = & $exe verify -c 'frpc.toml' 2>&1 | Out-String
-        $verifyCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $savedPref
-        Pop-Location
-    }
-    if ($verifyCode -ne 0) { throw ('frpc.toml 校验失败：' + $verifyOutput.Trim()) }
+    Push-Location -LiteralPath $Dir
+    try { $r = Invoke-Quiet $candidate @('verify', '-c', 'frpc.toml') } finally { Pop-Location }
+    if ($r.Code -ne 0) { throw ('frpc.toml 校验失败：' + $r.Output) }
 
     # 替换旧的计划任务，并结束从本目录启动的残留 frpc 进程，避免同一配置重复运行
     [void](Remove-FrpcTask)
+    if ($candidate -ne $Exe) { Move-Item -LiteralPath $NewExe -Destination $Exe -Force }
 
     # 允许 LocalService 读取本目录（不改动其它权限）
     $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-    & $icacls $dir /grant '*S-1-5-19:(OI)(CI)(RX)' /Q | Out-Null
+    & $icacls $Dir /grant '*S-1-5-19:(OI)(CI)(RX)' /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '无法为 LocalService 授予本目录的读取权限。' }
 
-    $action    = New-ScheduledTaskAction -Execute $exe -Argument '-c frpc.toml' -WorkingDirectory $dir
+    $action    = New-ScheduledTaskAction -Execute $Exe -Argument '-c frpc.toml' -WorkingDirectory $Dir
     $trigger   = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited
     $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
@@ -849,41 +939,280 @@ try {
     Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
 
     Start-Sleep -Seconds 3
-    $running = Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+    $running = Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }
     if ($running) {
-        Write-Host '完成：frpc 已在后台运行，并设为开机自启。' -ForegroundColor Green
+        Write-Host ('完成：frpc ' + $Version + ' 已在后台运行，并设为开机自启。') -ForegroundColor Green
     } else {
         Write-Host '计划任务已创建，但未检测到 frpc 进程，请检查 frpc.exe 是否被杀毒软件拦截。' -ForegroundColor Yellow
     }
     Write-Host ('计划任务名称：' + $TaskName)
     Write-Host '移动文件夹或更新配置后，请重新运行 run.bat；卸载请运行 uninstall.bat。'
+}
+
+function Uninstall-Frpc {
+    if (Remove-FrpcTask) {
+        Write-Host ('已删除计划任务：' + $TaskName) -ForegroundColor Green
+    } else {
+        Write-Host ('没有找到计划任务「' + $TaskName + '」。')
+    }
+    Write-Host '已结束从本目录启动的 frpc，现在可以删除本文件夹。'
+}
+
+try {
+    if ($Uninstall) { Uninstall-Frpc } else { Install-Frpc }
     Wait-Close 0
 } catch {
-    Write-Host ('安装失败：' + $_.Exception.Message) -ForegroundColor Red
+    Write-Host ('失败：' + $_.Exception.Message) -ForegroundColor Red
     Wait-Close 1
 }
 '''
 
+INSTALL_SH = r'''#!/usr/bin/env bash
+# frpc 安装 / 卸载脚本（Linux + systemd，由 deploy.sh 生成）
+#   sudo bash install.sh               安装或更新：下载与服务端同版本的 frpc（校验官方 SHA256；
+#                                      本目录已有同版本 frpc 时直接使用），安装为 systemd 服务并设为开机自启
+#   sudo bash install.sh --uninstall   卸载
+set -Eeuo pipefail
+umask 022
 
-def frp_label(host):
-    """主机名中可用于 Windows 计划任务名称与目录名的部分"""
-    return re.sub(r'[^A-Za-z0-9.-]+', '-', host).strip('.-') or 'server'
+ROLE=@ROLE@
+VERSION=@VERSION@
+SERVICE=@SERVICE@
+DESC=@DESC@
+LOW_PORT=@LOW_PORT@
+# 下载地址，依次尝试（部署时选择的来源在前，最后是 GitHub 官方）
+BASES=(@BASES@)
+DEST="/opt/$SERVICE"
+UNIT="/etc/systemd/system/$SERVICE.service"
+SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+sha_of() {
+    case $1 in
+        amd64)  printf '%s' @SHA_LINUX_AMD64@ ;;
+        arm64)  printf '%s' @SHA_LINUX_ARM64@ ;;
+        arm_hf) printf '%s' @SHA_LINUX_ARM_HF@ ;;
+        arm)    printf '%s' @SHA_LINUX_ARM@ ;;
+    esac
+}
+
+ok()   { printf '\033[1;32m[完成]\033[0m %s\n' "$*"; }
+note() { printf '[信息] %s\n' "$*"; }
+die()  { printf '\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die '请用 root 运行：sudo bash install.sh'
+[[ -d /run/systemd/system ]] || die '需要由 systemd 管理的系统。'
+
+if [[ $# -gt 0 && $1 == --uninstall ]]; then
+    if [[ -f $UNIT ]] && ! grep -qF '(deploy.sh)' "$UNIT"; then die "$UNIT 不是本脚本创建的，未修改。"; fi
+    systemctl disable --now "$SERVICE.service" >/dev/null 2>&1 || true
+    rm -f -- "$UNIT"
+    systemctl daemon-reload
+    rm -rf -- "$DEST"
+    ok "已卸载 $SERVICE（系统账户 frpc 保留，不再需要时可执行 userdel frpc）"
+    exit 0
+fi
+[[ $# -eq 0 ]] || die '用法：sudo bash install.sh [--uninstall]'
+
+for f in frpc.toml ca.crt; do [[ -f $SRC/$f ]] || die "缺少文件：$SRC/$f"; done
+[[ ! -e $UNIT ]] || grep -qF '(deploy.sh)' "$UNIT" || die "$UNIT 不是本脚本创建的，未修改。"
+for c in curl tar sha256sum awk; do
+    command -v "$c" >/dev/null 2>&1 || die "缺少 $c，请先安装（Debian / Ubuntu：apt-get install -y curl tar coreutils gawk）。"
+done
+case $(uname -m) in
+    x86_64|amd64)  A=amd64 ;;
+    aarch64|arm64) A=arm64 ;;
+    armv7*|armv8l) A=arm_hf ;;
+    armv5*|armv6*) A=arm ;;
+    *) die "不支持的 CPU 架构：$(uname -m)" ;;
+esac
+
+# 暂存目录放在 /var/tmp：部分系统的 /tmp 挂载为 noexec，无法运行下载的 frpc
+TMP=$(mktemp -d /var/tmp/frpc-install.XXXXXXXX)
+trap 'rm -rf -- "$TMP"' EXIT
+ver_of() { if [[ -f $1 && ! -L $1 ]]; then timeout 15 "$1" -v 2>/dev/null || true; fi; }
+BIN=""
+if [[ $(ver_of "$DEST/frpc") == "$VERSION" ]]; then
+    BIN=$DEST/frpc
+    note "已安装 frpc $VERSION，跳过下载。"
+elif [[ -f $SRC/frpc ]] && { install -m 755 "$SRC/frpc" "$TMP/frpc-local"; [[ $(ver_of "$TMP/frpc-local") == "$VERSION" ]]; }; then
+    BIN=$TMP/frpc-local
+    note "使用本目录的 frpc $VERSION，跳过下载。"
+else
+    WANT=$(sha_of "$A")
+    NAME="frp_${VERSION}_linux_${A}"
+    [[ $WANT =~ ^[0-9a-f]{64}$ ]] \
+        || die "部署时未取得 ${NAME}.tar.gz 的官方 SHA256，无法自动下载。请手动下载该文件，把其中的 frpc 放到本目录后重试。"
+    while :; do
+        for base in "${BASES[@]}"; do
+            note "下载：${base}${NAME}.tar.gz"
+            if curl -fL --retry 2 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
+                   --proto '=https' --proto-redir '=https' --progress-bar -o "$TMP/frp.tar.gz" "${base}${NAME}.tar.gz"; then
+                if [[ $(sha256sum "$TMP/frp.tar.gz" | awk '{print $1}') == "$WANT" ]]; then break 2; fi
+                printf 'SHA256 校验失败（下载不完整或文件被篡改），已丢弃。\n' >&2
+            else
+                printf '下载失败。\n' >&2
+            fi
+        done
+        printf '所有下载地址都失败了，请检查本机网络。\n' >&2
+        read -r -p '重试？[Y/n] ' reply || reply=n
+        if [[ $reply =~ ^[nN] ]]; then die '已取消。'; fi
+    done
+    ok 'SHA256 校验通过'
+    tar -xzf "$TMP/frp.tar.gz" -C "$TMP" --no-same-owner "$NAME/frpc" || die '解压失败。'
+    [[ -f $TMP/$NAME/frpc && ! -L $TMP/$NAME/frpc ]] || die '安装包中的 frpc 不是普通文件。'
+    chmod 755 "$TMP/$NAME/frpc"
+    [[ $(ver_of "$TMP/$NAME/frpc") == "$VERSION" ]] || die "下载的 frpc 版本与预期的 $VERSION 不一致。"
+    BIN=$TMP/$NAME/frpc
+fi
+
+( cd "$SRC" && "$BIN" verify -c ./frpc.toml >/dev/null ) || die 'frpc.toml 校验失败。'
+
+if ! getent passwd frpc >/dev/null; then
+    if getent group frpc >/dev/null; then
+        useradd --system --gid frpc --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin frpc
+    else
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin frpc
+    fi
+fi
+systemctl stop "$SERVICE.service" >/dev/null 2>&1 || true
+install -d -m 750 -o root -g frpc "$DEST"
+if [[ $BIN != "$DEST/frpc" ]]; then install -m 755 "$BIN" "$DEST/frpc"; fi
+install -m 640 -o root -g frpc "$SRC/frpc.toml" "$DEST/frpc.toml"
+install -m 644 -o root -g frpc "$SRC/ca.crt" "$DEST/ca.crt"
+
+CAPS=$'CapabilityBoundingSet=\nAmbientCapabilities='
+if [[ $LOW_PORT == 1 ]]; then
+    CAPS=$'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE'
+fi
+cat > "$UNIT" <<UNIT_EOF
+[Unit]
+Description=$DESC
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=frpc
+Group=frpc
+WorkingDirectory=$DEST
+ExecStart=$DEST/frpc -c $DEST/frpc.toml
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+$CAPS
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+chmod 644 "$UNIT"
+systemctl daemon-reload
+systemctl enable "$SERVICE.service" >/dev/null 2>&1
+systemctl restart "$SERVICE.service"
+sleep 3
+if systemctl is-active --quiet "$SERVICE.service"; then
+    ok "frpc $VERSION（$ROLE）已运行，并设为开机自启：$SERVICE.service"
+    note "查看日志：journalctl -u $SERVICE -f"
+else
+    journalctl -u "$SERVICE.service" -n 20 --no-pager >&2 || true
+    die "$SERVICE 启动失败（见上方日志）。"
+fi
+'''
+
+PROJECT_RE = r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,38}[A-Za-z0-9])?'
+CLIENT_SHA_KEYS = ('windows_amd64', 'windows_arm64', 'linux_amd64', 'linux_arm64', 'linux_arm_hf', 'linux_arm')
 
 
-def frp_task_name(host):
-    return 'frpc-%s-autostart' % frp_label(host)
+def client_names(project, role):
+    """(Windows 计划任务名称, Linux 服务名称)；含角色，同一台电脑上 TARGET / VISITOR 可以并存"""
+    base = 'frpc-%s-%s' % (project, role.lower())
+    return base + '-autostart', base
 
 
 def ps_str(s):
     return "'" + s.replace("'", "''") + "'"
 
 
+def fill(tpl, **vals):
+    """替换模板中的 @键@；值须已按目标语言加好引号"""
+    out = re.sub(r'@([A-Z][A-Z0-9_]*)@', lambda m: vals[m.group(1)], tpl)
+    if re.search(r'@[A-Z][A-Z0-9_]*@', out):
+        fail('内部错误：模板中有未替换的占位符')
+    return out
+
+
+def client_doc(role, c, mode_text, has_exe):
+    task, service = client_names(c['project'], role)
+    tp, vp, ver = c['target_port'], c['visitor_port'], c['version']
+    if role == 'TARGET':
+        head = ['frp 客户端 —— 被访问端（TARGET）', '=' * 46, '',
+                '作用：把本机 TCP %d 端口（例如远程桌面 3389）提供给访问端（VISITOR）。' % tp]
+        tail = ['- 被访问端须开启对应服务（例如远程桌面），并使用强密码；远程桌面建议开启网络级别身份验证（NLA）。']
+    else:
+        head = ['frp 客户端 —— 访问端（VISITOR）', '=' * 46, '',
+                '作用：在本机监听 127.0.0.1:%d，连接它即到达被访问端电脑的 TCP %d 端口。' % (vp, tp),
+                '      例如远程桌面：运行 mstsc，「计算机」填写 127.0.0.1:%d。' % vp]
+        tail = ['- 127.0.0.1:%d 只有本机可以连接。' % vp,
+                '- ' + ('流量全部经服务器中转，速度受服务器带宽限制。' if c['mode'] == 'stcp'
+                        else '首次连接需数秒建立点对点通道；打不通时自动改走服务器中转。')]
+    body = [
+        '连接方式：' + mode_text,
+        '服务器：%s:%d（TLS 加密，用本目录的 ca.crt 校验服务器证书）' % (c['ip'], c['frps_port']),
+        '项目名称：%s；frp 版本：%s（安装时自动下载，并校验官方 SHA256）' % (c['project'], ver),
+        '',
+        '【Windows】',
+        '1. 把整个文件夹放到固定位置，例如 C:\\frpc\\%s（安装后不要移动或删除）。' % c['project'],
+        '2. 双击 run.bat，在授权窗口中选择「是」。脚本会：',
+        '   - 下载 frpc.exe 并校验 SHA256（本目录已有同版本 frpc.exe 时跳过）；',
+        '   - 创建开机自启计划任务「%s」，以 LocalService 身份在后台运行。' % task,
+        '3. 移动文件夹或替换 frpc.toml / ca.crt 后，需重新运行 run.bat。',
+        '卸载：双击 uninstall.bat，然后删除文件夹。',
+        '',
+        '【Linux（systemd）】',
+        '1. 把整个文件夹复制到电脑上，在文件夹中执行：sudo bash install.sh',
+        '   frpc 安装到 /opt/%s，服务名称 %s.service。' % (service, service),
+        '2. 查看状态：systemctl status %s    查看日志：journalctl -u %s -f' % (service, service),
+        '卸载：sudo bash install.sh --uninstall',
+        '',
+        '注意事项：',
+        '- frpc.toml 内含认证密钥与访问密钥，请勿公开或上传到网上。',
+        '- 安装时需能访问 %s；下载失败可按提示重试。' % ('GitHub' if len(c['bases']) == 1 else '部署时选择的下载来源或 GitHub'),
+        '  无法联网时：手动下载 frp_%s_windows_amd64.zip（Linux 为 frp_%s_linux_amd64.tar.gz），' % (ver, ver),
+        '  把其中的 frpc.exe（Windows）或 frpc（Linux）放到本目录后再安装。',
+        '- 杀毒软件（含 Windows Defender）可能误删 frpc.exe，必要时为该文件夹添加排除项。',
+        '- 本机端口无需放行；服务器需放行 TCP %d。' % c['frps_port'],
+    ]
+    if has_exe:
+        body.append('- 本目录已附带 Windows 版 frpc.exe，安装时不再下载。')
+    return '\n'.join(head + body + tail) + '\n'
+
+
+FRP_MODES = {
+    # 连接方式: 使用的通道类型（TARGET 的 proxies 与 VISITOR 的 visitors 一一对应）
+    'fallback': ('xtcp', 'stcp'),
+    'stcp': ('stcp',),
+}
+
+
 def build_frp(root, c):
     import tomllib
     root = P(root)
+    mode = c.get('mode', '')
+    if mode not in FRP_MODES:
+        fail('未知的 frp 连接方式：' + mode)
+    project, ver = c.get('project', ''), c.get('version', '')
+    if not re.fullmatch(PROJECT_RE, project):
+        fail('项目名称格式不正确：' + project)
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', ver):
+        fail('frp 版本号格式不正确')
     for k in ('frps_port', 'web_port', 'target_port', 'visitor_port', 'timeout'):
         c[k] = int(c[k])
-    web, fallback, keep = flag(c, 'web'), flag(c, 'fallback'), flag(c, 'keep_tunnel')
+    use_xtcp = mode == 'fallback'
+    web, keep = flag(c, 'web'), flag(c, 'keep_tunnel')
     ip = c['ip']
 
     s = [
@@ -929,86 +1258,128 @@ def build_frp(root, c):
         'log.to = "console"',
         'log.level = "info"',
     ]
-    if c.get('stun'):
+    if use_xtcp and c.get('stun'):
         common.append(f'natHoleStunServer = {q(c["stun"])}')
 
-    target = ['# frpc 配置 —— 被访问端 TARGET（由 deploy.sh 生成，含认证密钥，请勿公开）'] + common + [
-        '',
-        '[[proxies]]',
-        'name = "target_xtcp"',
-        'type = "xtcp"',
-        f'secretKey = {q(c["xtcp_key"])}',
-        'localIP = "127.0.0.1"',
-        f'localPort = {c["target_port"]}',
-        'transport.useEncryption = true',
-        'transport.useCompression = false',
-    ]
-    visitor = ['# frpc 配置 —— 访问端 VISITOR（由 deploy.sh 生成，含认证密钥，请勿公开）'] + common
-    if fallback:
-        target += [
+    def proxy(kind, key):
+        return [
             '',
             '[[proxies]]',
-            'name = "target_stcp"',
-            'type = "stcp"',
-            f'secretKey = {q(c["stcp_key"])}',
+            f'name = "target_{kind}"',
+            f'type = "{kind}"',
+            f'secretKey = {q(c[key])}',
             'localIP = "127.0.0.1"',
             f'localPort = {c["target_port"]}',
             'transport.useEncryption = true',
             'transport.useCompression = false',
         ]
-        visitor += [
-            '',
-            '# STCP 中转通道：只作为 XTCP 失败时的备用，不单独监听本机端口',
-            '[[visitors]]',
-            'name = "target_stcp_visitor"',
-            'type = "stcp"',
-            'serverName = "target_stcp"',
-            f'secretKey = {q(c["stcp_key"])}',
-            'bindAddr = "127.0.0.1"',
-            'bindPort = -1',
-            'transport.useEncryption = true',
-            'transport.useCompression = false',
-        ]
+
+    target = ['# frpc 配置 —— 被访问端 TARGET（由 deploy.sh 生成，含认证密钥，请勿公开）'] + common
+    visitor = ['# frpc 配置 —— 访问端 VISITOR（由 deploy.sh 生成，含认证密钥，请勿公开）'] + common
+    if use_xtcp:
+        target += proxy('xtcp', 'xtcp_key')
+    target += proxy('stcp', 'stcp_key')
+    # fallback：STCP 只作为 XTCP 失败时的备用，不单独监听；stcp：STCP 直接监听本机端口
     visitor += [
         '',
+        '# STCP 中转通道：只作为 XTCP 失败时的备用，不单独监听本机端口' if use_xtcp
+        else '# 强制中转（STCP）：本机 127.0.0.1:%d → VPS → TARGET 的 TCP %d，不打洞' % (c['visitor_port'], c['target_port']),
         '[[visitors]]',
-        'name = "target_xtcp_visitor"',
-        'type = "xtcp"',
-        'serverName = "target_xtcp"',
-        f'secretKey = {q(c["xtcp_key"])}',
+        'name = "target_stcp_visitor"',
+        'type = "stcp"',
+        'serverName = "target_stcp"',
+        f'secretKey = {q(c["stcp_key"])}',
         'bindAddr = "127.0.0.1"',
-        f'bindPort = {c["visitor_port"]}',
-        f'protocol = {q(c["protocol"])}',
-        f'keepTunnelOpen = {"true" if keep else "false"}',
+        'bindPort = %d' % (-1 if use_xtcp else c['visitor_port']),
         'transport.useEncryption = true',
         'transport.useCompression = false',
     ]
-    if fallback:
-        visitor += ['fallbackTo = "target_stcp_visitor"', f'fallbackTimeoutMs = {c["timeout"]}']
+    if use_xtcp:
+        visitor += [
+            '',
+            '[[visitors]]',
+            'name = "target_xtcp_visitor"',
+            'type = "xtcp"',
+            'serverName = "target_xtcp"',
+            f'secretKey = {q(c["xtcp_key"])}',
+            'bindAddr = "127.0.0.1"',
+            f'bindPort = {c["visitor_port"]}',
+            f'protocol = {q(c["protocol"])}',
+            f'keepTunnelOpen = {"true" if keep else "false"}',
+            'transport.useEncryption = true',
+            'transport.useCompression = false',
+            'fallbackTo = "target_stcp_visitor"',
+            f'fallbackTimeoutMs = {c["timeout"]}',
+        ]
 
     root.mkdir(parents=True, exist_ok=True)
     write_text(root / 'frps.toml', frps)
-    mode = ('XTCP 点对点优先，%d 毫秒未连通则改走 STCP 中转' % c['timeout']) if fallback \
-        else '仅 XTCP 点对点（打洞失败时无法连接）'
-    exe_note = '' if flag(c, 'has_exe') else \
-        '\n- 本目录没有附带 frpc.exe：请从 frp 官方 GitHub 发布页下载 frp_%s_windows_%s.zip，取出 frpc.exe 放到本目录。\n' \
-        % (c['version'], c.get('win_arch') or 'amd64')
-    task = frp_task_name(c['host'])
-    fmt = dict(ip=ip, frps_port=c['frps_port'], target_port=c['target_port'],
-               visitor_port=c['visitor_port'], mode=mode, exe_note=exe_note,
-               label=frp_label(c['host']), task=task)
-    for role, body, doc in (('TARGET', target, TARGET_DOC), ('VISITOR', visitor, VISITOR_DOC)):
+    mode_text = {
+        'fallback': 'P2P 打洞（XTCP）优先，%d 毫秒未连通则改走 VPS 中转（STCP）' % c['timeout'],
+        'stcp': '强制经 VPS 中转（STCP），不打洞',
+    }[mode]
+
+    # 客户端安装脚本：下载地址与官方 SHA256
+    c['bases'] = [b for b in c.get('bases', '').split('\n') if b]
+    if not c['bases'] or not all(re.fullmatch(r'https://[^\s\'"\\`$]+/', b) for b in c['bases']):
+        fail('客户端下载地址格式不正确')
+    sha = {k: c.get('sha_' + k, '').lower() for k in CLIENT_SHA_KEYS}
+    for k, v in sha.items():
+        if v and not re.fullmatch(r'[0-9a-f]{64}', v):
+            fail('SHA256 格式不正确：' + k)
+    has_exe = flag(c, 'has_exe')
+    sq = shlex.quote
+    for role, body in (('TARGET', target), ('VISITOR', visitor)):
         d = root / 'clients' / role
         d.mkdir(parents=True, exist_ok=True)
-        desc = 'frpc %s：服务器 %s（%s:%d），由 deploy.sh 创建' % (role, c['host'], ip, c['frps_port'])
-        ps1 = INSTALL_PS1.replace('@TASK_NAME@', ps_str(task)).replace('@TASK_DESC@', ps_str(desc))
+        task, service = client_names(project, role)
+        desc = 'frpc %s：项目 %s（%s:%d），由 deploy.sh 创建' % (role, project, ip, c['frps_port'])
+        ps1 = fill(INSTALL_PS1, TASK_NAME=ps_str(task), TASK_DESC=ps_str(desc), VERSION=ps_str(ver),
+                   SHA_AMD64=ps_str(sha['windows_amd64']), SHA_ARM64=ps_str(sha['windows_arm64']),
+                   BASES=', '.join(ps_str(b) for b in c['bases']))
+        low = role == 'VISITOR' and c['visitor_port'] < 1024
+        sh = fill(INSTALL_SH, ROLE=sq(role), VERSION=sq(ver), SERVICE=sq(service),
+                  DESC=sq('frpc %s for %s (%s:%d) (deploy.sh)' % (role, project, ip, c['frps_port'])),
+                  LOW_PORT=sq('1' if low else '0'), BASES=' '.join(sq(b) for b in c['bases']),
+                  SHA_LINUX_AMD64=sq(sha['linux_amd64']), SHA_LINUX_ARM64=sq(sha['linux_arm64']),
+                  SHA_LINUX_ARM_HF=sq(sha['linux_arm_hf']), SHA_LINUX_ARM=sq(sha['linux_arm']))
         write_text(d / 'frpc.toml', '\n'.join(body) + '\n')
         write_text(d / 'run.bat', RUN_BAT, crlf=True)
         write_text(d / 'uninstall.bat', UNINSTALL_BAT, crlf=True)
         write_text(d / 'install-task.ps1', ps1, bom=True, crlf=True)
-        write_text(d / '使用说明.txt', doc.format(**fmt), bom=True, crlf=True)
+        write_text(d / 'install.sh', sh)
+        (d / 'install.sh').chmod(0o755)
+        write_text(d / '使用说明.txt', client_doc(role, c, mode_text, has_exe), bom=True, crlf=True)
     for f in [root / 'frps.toml', *root.glob('clients/*/frpc.toml')]:
         tomllib.loads(f.read_text(encoding='utf-8'))
+    check_frp(root, mode)
+
+
+def check_frp(root, mode):
+    """按连接方式核对 TARGET / VISITOR 的代理与访问者是否一一对应"""
+    import tomllib
+    root = P(root)
+    t, v = (tomllib.loads((root / 'clients' / r / 'frpc.toml').read_text(encoding='utf-8'))
+            for r in ('TARGET', 'VISITOR'))
+    want = sorted(FRP_MODES[mode])
+    proxies = {p['type']: p for p in t.get('proxies', [])}
+    visitors = {x['type']: x for x in v.get('visitors', [])}
+    if sorted(proxies) != want or sorted(visitors) != want or v.get('proxies') or t.get('visitors'):
+        fail('%s：代理类型不正确' % mode)
+    for kind, p in proxies.items():
+        x = visitors[kind]
+        if x['serverName'] != p['name'] or x['secretKey'] != p['secretKey']:
+            fail('%s：%s 的名称或访问密钥不匹配' % (mode, kind))
+    entry = visitors['xtcp' if mode == 'fallback' else 'stcp']
+    if not 1 <= entry['bindPort'] <= 65535 or entry['bindAddr'] != '127.0.0.1':
+        fail('%s：访问端监听地址不正确' % mode)
+    if mode == 'fallback':
+        if visitors['stcp']['bindPort'] != -1 or entry.get('fallbackTo') != visitors['stcp']['name']:
+            fail('fallback：STCP 备用通道配置不正确')
+    elif 'fallbackTo' in entry:
+        fail('%s：不应配置 fallbackTo' % mode)
+    if mode == 'stcp' and ('natHoleStunServer' in t or 'natHoleStunServer' in v):
+        fail('stcp：配置中出现了打洞（STUN）设置')
 
 
 # ---------- Tailscale ACL ----------
@@ -1242,25 +1613,13 @@ def main():
                 names.add(n)
         print('1' if args[0] in tags else '0')
         print(names.pop() if len(names) == 1 else '')
-    elif cmd == 'frp-task-name':
-        print(frp_task_name(args[0]))
+    elif cmd == 'client-names':
+        print(*client_names(args[0], args[1]), sep='\n')
     elif cmd == 'hostname-valid':
         sys.exit(0 if re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', args[0]) else 1)
     elif cmd == 'stun-valid':
         m = re.fullmatch(r'([A-Za-z0-9.-]+):([0-9]{1,5})', args[0])
         sys.exit(0 if m and 1 <= int(m[2]) <= 65535 else 1)
-    elif cmd == 'ports':
-        out = []
-        for p in args[0].replace(' ', ',').split(','):
-            if not p:
-                continue
-            if not p.isdigit() or not 1 <= int(p) <= 65535:
-                fail('端口无效')
-            if str(int(p)) not in out:
-                out.append(str(int(p)))
-        if not out:
-            fail('没有端口')
-        print(','.join(out))
     elif cmd == 'extract-files':
         extract_files(args[0], args[1], args[2:])
     elif cmd == 'extract-tree':
@@ -1351,6 +1710,8 @@ def main():
         hosts(args[0], args[1], args[2])
     elif cmd == 'build-frp':
         build_frp(args[0], read_fields())
+    elif cmd == 'frp-check':
+        check_frp(args[0], args[1])
     elif cmd == 'build-acl':
         build_acl(args[0], read_fields())
     elif cmd == 'build-derp-region':
@@ -1460,6 +1821,45 @@ scan_offline() {
 }
 
 # -------------------------------------------------------------- 交互收集 ----
+# label_clean 文本：转成只含字母、数字、点、连字符的名称（最多 40 位）
+label_clean() {
+    local s
+    s=$(printf '%s' "${1:0:80}" | LC_ALL=C sed -E 's/[^A-Za-z0-9.-]+/-/g; s/^[.-]+//')
+    s=${s:0:40}
+    while [[ $s == *[.-] ]]; do s=${s%?}; done
+    printf '%s' "${s:-server}"
+}
+
+label_valid() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,38}[A-Za-z0-9])?$ ]]; }
+
+# project_dir_free 名称 [上级目录]：<上级目录>/<名称>（默认 /root）不存在，或是本脚本先前创建的导出目录
+project_dir_free() {
+    local d=${2:-/root}/$1
+    [[ ! -e $d && ! -L $d ]] || [[ -d $d && ! -L $d && -f $d/$EXPORT_MARK ]]
+}
+
+collect_project() {
+    local def
+    step '项目名称'
+    def=$(label_clean "$(hostnamectl --static 2>/dev/null || hostname 2>/dev/null || true)")
+    note "项目名称用于导出目录 /root/<项目名称>，以及客户端的计划任务 / 服务名称（例如 frpc-${def}-target）。"
+    note '多台 VPS 使用不同的项目名称，客户端可在同一台电脑上并存。'
+    while :; do
+        ask PROJECT '项目名称（字母、数字、点、连字符，最多 40 位）' "$def"
+        if ! label_valid "$PROJECT"; then
+            warn '格式不正确：只能包含字母、数字、点、连字符，且首尾须为字母或数字。'
+            continue
+        fi
+        if ! project_dir_free "$PROJECT"; then
+            warn "/root/$PROJECT 已存在，且不是本脚本的导出目录；请换一个项目名称。"
+            continue
+        fi
+        break
+    done
+    EXPORT_ROOT=/root/$PROJECT
+    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 已存在（先前部署），同名文件将被覆盖。"; fi
+}
+
 collect_hostname() {
     step '系统主机名'
     CURRENT_HOST=$(hostnamectl --static 2>/dev/null || true)
@@ -1482,7 +1882,7 @@ collect_hostname() {
 
 collect_components() {
     step '选择要部署的组件'
-    if yesno '部署 frp 服务端（含 Windows 客户端 TARGET / VISITOR）？' y; then WANT_FRP=1; fi
+    if yesno '部署 frp 服务端（含 Windows / Linux 客户端包 TARGET / VISITOR）？' y; then WANT_FRP=1; fi
     if yesno '部署 Tailscale 节点（默认开启 Peer Relay）？' y; then WANT_TS=1; fi
     if yesno '部署自建 DERP 中继（derper）？' y; then WANT_DERP=1; fi
     if (( WANT_DERP && ! WANT_TS )); then
@@ -1523,7 +1923,7 @@ ensure_server_ip() {
 collect_frp() {
     local def base sel
     local -a args=()
-    step 'frp 服务端与 Windows 客户端'
+    step 'frp 服务端与客户端'
 
     sub '安装包'
     FRP_DL=""; GH_PREFIX=""; FRP_VERSION=""; FRP_LOCAL=""
@@ -1544,35 +1944,34 @@ collect_frp() {
         FRP_SRC=online
     fi
 
-    args=()
-    if (( ${#OFF_FRP_WIN[@]} )); then args+=(local "脚本目录下的 Windows 包（${#OFF_FRP_WIN[@]} 个）"); def=local; else def=amd64; fi
-    args+=(amd64 '在线下载 x64 版'
-           arm64 '在线下载 ARM64 版'
-           none  '不附带 frpc.exe（自行放入 TARGET / VISITOR 目录）')
-    choose_key sel 'Windows 客户端 frpc.exe（版本与服务端相同）：' "$def" "${args[@]}"
-    FRP_WIN_SRC=$sel
-    case $sel in
-        local)
-            pick_file FRP_WIN_LOCAL '请选择 Windows 包：' "${OFF_FRP_WIN[@]}"
-            base=${FRP_WIN_LOCAL##*/}
-            if [[ $base =~ ^frp_([0-9]+\.[0-9]+\.[0-9]+)_windows_(amd64|arm64)\.zip$ ]]; then
-                FRP_WIN_VERSION=${BASH_REMATCH[1]}; FRP_WIN_ARCH=${BASH_REMATCH[2]}
-            else
-                die "无法识别 Windows 包文件名：$base"
-            fi
-            if [[ -n $FRP_VERSION && $FRP_WIN_VERSION != "$FRP_VERSION" ]]; then
-                warn "Windows 包版本 $FRP_WIN_VERSION 与服务端 $FRP_VERSION 不同。"
-                if ! yesno '仍使用该 Windows 包？' n; then die '已取消。'; fi
-            fi
-            ;;
-        amd64|arm64)
-            FRP_WIN_SRC=online; FRP_WIN_ARCH=$sel
-            if [[ -z $FRP_DL ]]; then
-                choose_key sel 'Windows 包下载来源：' github "${FRP_SOURCES[@]}"
-                set_frp_dl "$sel"
-            fi
-            ;;
-    esac
+    sub '客户端'
+    note '客户端包内含 Windows / Linux 安装脚本：在两端电脑上运行后，自动下载与服务端同版本的 frpc'
+    note '（校验官方 SHA256），并安装为开机自启的后台服务。'
+    if [[ -z $FRP_DL ]]; then
+        choose_key sel '客户端下载 frpc 的来源（失败时改用 GitHub 官方）：' github "${FRP_SOURCES[@]}"
+        set_frp_dl "$sel"
+    else
+        note "客户端使用同一下载来源（$(frp_dl_desc)），失败时改用 GitHub 官方。"
+    fi
+    FRP_WIN_SRC=download; FRP_WIN_LOCAL=""; FRP_WIN_VERSION=""
+    if (( ${#OFF_FRP_WIN[@]} )); then
+        choose_key FRP_WIN_SRC 'Windows 版 frpc.exe：' download \
+            download '安装时由客户端电脑下载（推荐）' \
+            local    "附带脚本目录下的 Windows 离线包（客户端电脑无法联网时用，${#OFF_FRP_WIN[@]} 个）"
+    fi
+    if [[ $FRP_WIN_SRC == local ]]; then
+        pick_file FRP_WIN_LOCAL '请选择 Windows 包：' "${OFF_FRP_WIN[@]}"
+        base=${FRP_WIN_LOCAL##*/}
+        if [[ $base =~ ^frp_([0-9]+\.[0-9]+\.[0-9]+)_windows_(amd64|arm64)\.zip$ ]]; then
+            FRP_WIN_VERSION=${BASH_REMATCH[1]}; FRP_WIN_ARCH=${BASH_REMATCH[2]}
+        else
+            die "无法识别 Windows 包文件名：$base"
+        fi
+        if [[ -n $FRP_VERSION && $FRP_WIN_VERSION != "$FRP_VERSION" ]]; then
+            warn "Windows 包版本 $FRP_WIN_VERSION 与服务端 $FRP_VERSION 不同，不附带；客户端安装时将自行下载 $FRP_VERSION。"
+            FRP_WIN_SRC=download; FRP_WIN_LOCAL=""; FRP_WIN_VERSION=""
+        fi
+    fi
 
     sub '端口'
     ask_port FRPS_PORT 'frps 服务端口' 7500 TCP open
@@ -1592,54 +1991,70 @@ collect_frp() {
             warn '密码至少 8 个字符。'
         done
     fi
-    ask_port FRP_TARGET_PORT 'TARGET（被访问端）共享的本机端口' 3389 TCP windows
-    ask_port FRP_VISITOR_PORT 'VISITOR（访问端）本机监听端口' 9969 TCP windows
+    ask_port FRP_TARGET_PORT 'TARGET（被访问端）共享的本机端口' 3389 TCP client
+    ask_port FRP_VISITOR_PORT 'VISITOR（访问端）本机监听端口' 9969 TCP client
+
+    sub '连接方式'
+    note 'P2P 打洞：两端电脑直接连接，速度快、不占服务器带宽，但部分网络（如对称型 NAT）打不通。'
+    note 'VPS 中转：流量全部经服务器转发，任何网络都能连，速度受服务器带宽限制。'
+    choose_key FRP_MODE 'frp 连接方式：' fallback \
+        fallback 'P2P 打洞优先，打不通时自动改走 VPS 中转（推荐）' \
+        stcp     '强制经 VPS 中转（不打洞）'
 
     sub '连接参数'
-    FRP_MODE=fallback; FRP_FALLBACK=1; FRP_TIMEOUT=10000; FRP_PROTOCOL=quic; FRP_KEEP=1; FRP_STUN=""; FRP_CERT_DAYS=3650
-    recommend 'XTCP 优先，10 秒未连通改走 STCP 中转；QUIC；预建隧道；frp 内置 STUN；证书 3650 天'
+    FRP_TIMEOUT=10000; FRP_PROTOCOL=quic; FRP_KEEP=1; FRP_STUN=""; FRP_CERT_DAYS=3650
+    if [[ $FRP_MODE == fallback ]]; then
+        recommend '10 秒未打通改走中转；QUIC；预建隧道；frp 内置 STUN；证书 3650 天'
+    else
+        recommend '证书 3650 天'
+    fi
     if ! yesno '使用推荐的连接参数？' y; then
-        choose_key FRP_MODE '连接方式：' fallback \
-            fallback 'XTCP 点对点优先，失败时改走 STCP 中转（推荐）' \
-            xtcp '仅 XTCP 点对点（打洞失败时无法连接）'
-        FRP_FALLBACK=0
         if [[ $FRP_MODE == fallback ]]; then
-            FRP_FALLBACK=1
-            ask_int FRP_TIMEOUT 'XTCP 超时后改走中转（毫秒）' 10000 500 60000
-        fi
-        choose_key FRP_PROTOCOL 'XTCP 隧道协议：' quic quic 'QUIC（推荐）' kcp 'KCP'
-        FRP_KEEP=0
-        if yesno '预先建立并保持 XTCP 隧道？' y; then FRP_KEEP=1; fi
-        if yesno '自定义 XTCP 的 STUN 服务器？' n; then
-            warn 'STUN 服务器须支持 RFC 5780（返回 OTHER-ADDRESS）；Tailscale DERP 的 STUN 不支持，不能填写 derper 地址。'
-            while :; do
-                ask FRP_STUN 'STUN 地址（主机:端口，例如 stun.example.com:3478）' ''
-                if py stun-valid "$FRP_STUN"; then break; fi
-                warn '格式应为 主机:端口。'
-            done
+            ask_int FRP_TIMEOUT 'P2P 超时后改走中转（毫秒）' 10000 500 60000
+            choose_key FRP_PROTOCOL 'P2P（XTCP）隧道协议：' quic quic 'QUIC（推荐）' kcp 'KCP'
+            FRP_KEEP=0
+            if yesno '预先建立并保持 P2P 隧道？' y; then FRP_KEEP=1; fi
+            if yesno '自定义 P2P 打洞的 STUN 服务器？' n; then
+                warn 'STUN 服务器须支持 RFC 5780（返回 OTHER-ADDRESS）；Tailscale DERP 的 STUN 不支持，不能填写 derper 地址。'
+                while :; do
+                    ask FRP_STUN 'STUN 地址（主机:端口，例如 stun.example.com:3478）' ''
+                    if py stun-valid "$FRP_STUN"; then break; fi
+                    warn '格式应为 主机:端口。'
+                done
+            fi
         fi
         ask_int FRP_CERT_DAYS 'frp TLS 证书有效天数' 3650 30 36500
     fi
 
     sub '密钥'
-    FRP_STCP_KEY=""
+    FRP_XTCP_KEY=""; FRP_STCP_KEY=""
     if yesno '自动生成 Token 与访问密钥？' y; then
         FRP_TOKEN=$(openssl rand -hex 32)
-        FRP_XTCP_KEY=$(openssl rand -hex 32)
-        if (( FRP_FALLBACK )); then FRP_STCP_KEY=$(openssl rand -hex 32); fi
+        FRP_STCP_KEY=$(openssl rand -hex 32)
+        if [[ $FRP_MODE == fallback ]]; then FRP_XTCP_KEY=$(openssl rand -hex 32); fi
         note '已生成随机密钥。'
     else
         ask_secret FRP_TOKEN 'frps 认证 Token'
-        ask_secret FRP_XTCP_KEY 'XTCP 访问密钥'
-        while [[ $FRP_XTCP_KEY == "$FRP_TOKEN" ]]; do warn '访问密钥不能与 Token 相同。'; ask_secret FRP_XTCP_KEY 'XTCP 访问密钥'; done
-        if (( FRP_FALLBACK )); then
-            ask_secret FRP_STCP_KEY 'STCP 访问密钥'
-            while [[ $FRP_STCP_KEY == "$FRP_TOKEN" || $FRP_STCP_KEY == "$FRP_XTCP_KEY" ]]; do
-                warn 'STCP 密钥不能与其它密钥相同。'
-                ask_secret FRP_STCP_KEY 'STCP 访问密钥'
+        if [[ $FRP_MODE == fallback ]]; then
+            ask_secret FRP_XTCP_KEY 'P2P（XTCP）访问密钥'
+            while [[ $FRP_XTCP_KEY == "$FRP_TOKEN" ]]; do
+                warn '访问密钥不能与 Token 相同。'
+                ask_secret FRP_XTCP_KEY 'P2P（XTCP）访问密钥'
             done
         fi
+        ask_secret FRP_STCP_KEY '中转（STCP）访问密钥'
+        while [[ $FRP_STCP_KEY == "$FRP_TOKEN" || $FRP_STCP_KEY == "$FRP_XTCP_KEY" ]]; do
+            warn '访问密钥不能与其它密钥相同。'
+            ask_secret FRP_STCP_KEY '中转（STCP）访问密钥'
+        done
     fi
+}
+
+frp_mode_desc() {
+    case $FRP_MODE in
+        fallback) printf 'P2P 打洞优先，%s 毫秒未打通改走 VPS 中转' "$FRP_TIMEOUT" ;;
+        stcp)     printf '强制经 VPS 中转（不打洞）' ;;
+    esac
 }
 
 ts_installed_version() {
@@ -1801,32 +2216,15 @@ collect_derp() {
     fi
 }
 
-detect_ssh_ports() {
-    local ports="" d
-    if [[ -x /usr/sbin/sshd ]]; then
-        ports=$(/usr/sbin/sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | paste -sd, - || true)
-    fi
-    d=$(ss -H -lntp 2>/dev/null | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}' | paste -sd, - || true)
-    ports="${ports:+$ports,}$d"
-    if [[ -n ${SSH_CONNECTION:-} ]]; then
-        read -r _ _ _ d <<<"$SSH_CONNECTION"
-        ports="${ports:+$ports,}$d"
-    fi
-    py ports "$ports" 2>/dev/null || true
-}
-
 show_summary() {
-    local frp_desc win_desc ts_desc go_desc web_desc mode_desc login_desc relay_desc
+    local frp_desc win_desc ts_desc go_desc web_desc login_desc relay_desc
     step '确认部署内容'
     case $FRP_SRC in
         local) frp_desc="离线包 ${FRP_LOCAL##*/}" ;;
         *)     frp_desc="在线下载最新版本（$(frp_dl_desc)）" ;;
     esac
-    case $FRP_WIN_SRC in
-        local)  win_desc="离线包 ${FRP_WIN_LOCAL##*/}" ;;
-        online) win_desc="在线下载 $( if [[ $FRP_WIN_ARCH == arm64 ]]; then printf ARM64; else printf x64; fi ) 版（$(frp_dl_desc)）" ;;
-        *)      win_desc='不附带' ;;
-    esac
+    win_desc="安装时自行下载（$(frp_dl_desc)，失败时改用 GitHub 官方）"
+    if [[ $FRP_WIN_SRC == local ]]; then win_desc="Windows 附带离线包 ${FRP_WIN_LOCAL##*/}；Linux 安装时自行下载"; fi
     case $TS_SRC in
         apt)   ts_desc='官方 APT 软件源' ;;
         local) ts_desc="离线静态包 ${TS_LOCAL##*/}" ;;
@@ -1838,14 +2236,13 @@ show_summary() {
     esac
     web_desc='不启用'
     if (( FRP_WEB )); then web_desc="TCP $FRP_WEB_PORT（用户 $FRP_WEB_USER）"; fi
-    mode_desc='仅 XTCP'
-    if (( FRP_FALLBACK )); then mode_desc="XTCP 优先 + STCP 中转（${FRP_TIMEOUT} 毫秒）"; fi
     login_desc='浏览器登录链接'
     if [[ $TS_LOGIN == key ]]; then login_desc='auth key'; fi
     relay_desc='不开启'
     if (( RELAY_ENABLE )); then relay_desc="开启，UDP $RELAY_PORT"; fi
 
     sub '系统'
+    printf '  项目名称：%s；导出目录：%s\n' "$PROJECT" "$EXPORT_ROOT"
     if (( CHANGE_HOST )); then
         printf '  主机名：%s → %s\n' "$CURRENT_HOST" "$NEW_HOST"
     else
@@ -1855,10 +2252,15 @@ show_summary() {
     if (( WANT_FRP )); then
         sub 'frp'
         printf '  服务端安装包：%s\n' "$frp_desc"
-        printf '  Windows frpc.exe：%s\n' "$win_desc"
+        printf '  客户端 frpc：%s\n' "$win_desc"
         printf '  frps：TCP %s；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
         printf '  TARGET 共享本机 TCP %s → VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
-        printf '  连接方式：%s；协议：%s；证书：%s 天\n' "$mode_desc" "$FRP_PROTOCOL" "$FRP_CERT_DAYS"
+        printf '  连接方式：%s\n' "$(frp_mode_desc)"
+        if [[ $FRP_MODE == stcp ]]; then
+            printf '  证书：%s 天\n' "$FRP_CERT_DAYS"
+        else
+            printf '  P2P 协议：%s；预建隧道：%s；证书：%s 天\n' "$FRP_PROTOCOL" "$(yn "$FRP_KEEP")" "$FRP_CERT_DAYS"
+        fi
     fi
     if (( WANT_TS )); then
         sub 'Tailscale'
@@ -1908,16 +2310,29 @@ EOF
     rm -f -- "$d/ca.key" "$d/server.csr" "$d/server.ext"
 }
 
+# build_frp_files 是否附带frpc.exe(0|1) 输出目录
 build_frp_files() {
+    local a
+    local -a sha=()
+    for a in "${CLIENT_ASSETS[@]}"; do sha+=("sha_${a%%.*}" "${CLIENT_SHA[${a%%.*}]-}"); done
     printf '%s\0' \
         ip "$SERVER_IP" frps_port "$FRPS_PORT" web "$FRP_WEB" web_port "$FRP_WEB_PORT" \
         web_user "$FRP_WEB_USER" web_password "$FRP_WEB_PASSWORD" \
         target_port "$FRP_TARGET_PORT" visitor_port "$FRP_VISITOR_PORT" \
-        fallback "$FRP_FALLBACK" timeout "$FRP_TIMEOUT" protocol "$FRP_PROTOCOL" keep_tunnel "$FRP_KEEP" \
+        mode "$FRP_MODE" timeout "$FRP_TIMEOUT" protocol "$FRP_PROTOCOL" keep_tunnel "$FRP_KEEP" \
         stun "$FRP_STUN" token "$FRP_TOKEN" xtcp_key "$FRP_XTCP_KEY" stcp_key "$FRP_STCP_KEY" \
-        version "$FRP_VERSION" win_arch "$FRP_WIN_ARCH" has_exe "$1" host "$NEW_HOST" \
+        version "$FRP_VERSION" has_exe "$1" project "$PROJECT" bases "$(frp_client_bases)" "${sha[@]}" \
         | py build-frp "$2"
 }
+
+# client_name TARGET|VISITOR task|service：客户端的 Windows 计划任务 / Linux 服务名称
+client_name() {
+    local n
+    n=$(py client-names "$PROJECT" "$1")
+    if [[ $2 == task ]]; then printf '%s' "${n%%$'\n'*}"; else printf '%s' "${n#*$'\n'}"; fi
+}
+
+client_zip_name() { printf 'frp-clients-%s.zip' "$PROJECT"; }
 
 make_derp_cert() {
     local d=$1 crt key san
@@ -1968,7 +2383,7 @@ stage_frp() {
     else
         FRP_VERSION=$(frp_latest_version)
         while [[ ! $FRP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; do
-            warn '无法获取 frp 最新版本号（api.github.com 无法访问）。'
+            warn '无法获取 frp 最新版本号（github.com 与 api.github.com 都无法访问）。'
             ask FRP_VERSION 'frp 版本号（例如 0.72.0）' ''
             FRP_VERSION=${FRP_VERSION#v}
         done
@@ -1984,19 +2399,16 @@ stage_frp() {
     check_version "$dir/bin/frps" "$FRP_VERSION" frps
     check_version "$dir/bin/frpc" "$FRP_VERSION" frpc
 
-    case $FRP_WIN_SRC in
-        local)
+    # Windows 离线包只在与服务端同版本时附带（客户端安装脚本按版本判断是否需要下载）
+    if [[ $FRP_WIN_SRC == local ]]; then
+        if [[ $FRP_WIN_VERSION == "$FRP_VERSION" ]]; then
             py zip-extract "$FRP_WIN_LOCAL" "frp_${FRP_WIN_VERSION}_windows_${FRP_WIN_ARCH}/frpc.exe" "$dir/frpc.exe"
-            if [[ $FRP_WIN_VERSION != "$FRP_VERSION" ]]; then warn "Windows frpc $FRP_WIN_VERSION 与服务端 $FRP_VERSION 版本不同。"; fi
-            ;;
-        online)
-            FRP_WIN_VERSION=$FRP_VERSION
-            asset="frp_${FRP_VERSION}_windows_${FRP_WIN_ARCH}.zip"
-            frp_download "$FRP_VERSION" "$asset" "$dir/$asset"
-            py zip-extract "$dir/$asset" "frp_${FRP_VERSION}_windows_${FRP_WIN_ARCH}/frpc.exe" "$dir/frpc.exe"
-            ;;
-    esac
-    if [[ -f $dir/frpc.exe ]]; then has_exe=1; fi
+            has_exe=1
+        else
+            warn "Windows 离线包版本 $FRP_WIN_VERSION 与服务端 $FRP_VERSION 不同，不附带；客户端安装时将自行下载。"
+        fi
+    fi
+    load_client_sha
 
     make_frp_pki "$dir/pki"
     build_frp_files "$has_exe" "$dir/stage"
@@ -2175,17 +2587,26 @@ ts_login() {
 
 ts_relay() {
     local v
-    local -a args
-    if (( ! RELAY_ENABLE )); then return 0; fi
     v=$(ts_installed_version)
+    if (( ! RELAY_ENABLE )); then
+        # 重新部署时关闭先前开启的 Peer Relay（该设置由 tailscale set 保存，up --reset 不会清除）
+        if [[ -z $v ]] || ver_ge "$v" "$TS_MIN_RELAY"; then
+            tailscale set --relay-server-port= >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
     if [[ -n $v ]] && ! ver_ge "$v" "$TS_MIN_RELAY"; then
         warn "当前 Tailscale $v 不支持 Peer Relay（需要 $TS_MIN_RELAY 及以上），已跳过。"
         RELAY_ENABLE=0
         return 0
     fi
-    args=(set "--relay-server-port=$RELAY_PORT")
-    if (( RELAY_STATIC )); then args+=("--relay-server-static-endpoints=$SERVER_IP:$RELAY_PORT"); fi
-    tailscale "${args[@]}" || die '开启 Peer Relay 失败。'
+    tailscale set "--relay-server-port=$RELAY_PORT" || die '开启 Peer Relay 失败。'
+    if (( RELAY_STATIC )); then
+        tailscale set "--relay-server-static-endpoints=$SERVER_IP:$RELAY_PORT" || die '设置 Peer Relay 静态地址失败。'
+    else
+        # 清除先前部署可能设置的静态地址；旧版本没有该参数时忽略
+        tailscale set --relay-server-static-endpoints= >/dev/null 2>&1 || true
+    fi
     ok "Peer Relay 已开启：UDP $RELAY_PORT"
 }
 
@@ -2420,6 +2841,8 @@ keep_go_install() {
         return 0
     fi
     mv "$WORK/goroot/go" /usr/local/go
+    # 解压时目录按 umask 077 建为 0700，放开读取与进入权限，其它用户才能使用 Go
+    chmod -R go=rX /usr/local/go
     printf 'export PATH="$PATH:/usr/local/go/bin"\n' > /etc/profile.d/go-path.sh
     chmod 644 /etc/profile.d/go-path.sh
     ok 'Go 已保留到 /usr/local/go（重新登录后生效）'
@@ -2428,21 +2851,29 @@ keep_go_install() {
 # ------------------------------------------------------------ 导出与报告 ----
 # 每个组件部署完成后立即导出对应文件，并刷新部署摘要
 export_dir() {
-    install -d -m 700 "$EXPORT_ROOT"
+    if (( ! EXPORTED )); then
+        project_dir_free "$PROJECT" || die "$EXPORT_ROOT 已被其它程序占用（不是本脚本的导出目录），未写入。"
+        install -d -m 700 "$EXPORT_ROOT"
+        printf '由 deploy.sh 创建的导出目录（含密钥）。\n' > "$EXPORT_ROOT/$EXPORT_MARK"
+    fi
     EXPORTED=1
 }
 
 export_frp() {
-    local tmp="$EXPORT_ROOT/.frp-windows-clients.zip.tmp"
+    local r f out tmp
+    local -a need=()
+    out="$EXPORT_ROOT/$(client_zip_name)"; tmp="$EXPORT_ROOT/.$(client_zip_name).tmp"
     PHASE='导出 frp 客户端'
     export_dir
+    for r in TARGET VISITOR; do
+        for f in frpc.toml ca.crt run.bat uninstall.bat install-task.ps1 install.sh 使用说明.txt; do need+=("$r/$f"); done
+    done
     rm -f -- "$tmp"
     py zip "$WORK/frp/stage/clients" "$tmp"
-    py zip-check "$tmp" TARGET/frpc.toml TARGET/ca.crt TARGET/run.bat TARGET/uninstall.bat TARGET/install-task.ps1 \
-        VISITOR/frpc.toml VISITOR/ca.crt VISITOR/run.bat VISITOR/uninstall.bat VISITOR/install-task.ps1
+    py zip-check "$tmp" "${need[@]}"
     chmod 600 "$tmp"
-    mv -f -- "$tmp" "$EXPORT_ROOT/frp-windows-clients.zip"
-    ok "已导出：$EXPORT_ROOT/frp-windows-clients.zip"
+    mv -f -- "$tmp" "$out"
+    ok "已导出：$out"
 }
 
 export_acl() {
@@ -2470,6 +2901,7 @@ write_summary_file() {
     {
         printf '部署摘要（%s）\n' "$(date '+%Y-%m-%d %H:%M:%S')"
         printf '==================================================\n'
+        printf '项目名称：%s\n' "$PROJECT"
         printf '主机名：%s\n' "$NEW_HOST"
         if [[ -n $SERVER_IP ]]; then printf '公网 IPv4：%s\n' "$SERVER_IP"; fi
         if (( DONE_FRP )); then
@@ -2480,7 +2912,8 @@ write_summary_file() {
                 printf '         证书由私有 CA 签发，浏览器会提示不受信任；可导入客户端包中的 ca.crt。\n'
             fi
             printf '  TARGET 共享本机 TCP %s；VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
-            printf '  Windows 客户端：%s/frp-windows-clients.zip\n' "$EXPORT_ROOT"
+            printf '  连接方式：%s\n' "$(frp_mode_desc)"
+            printf '  客户端包：%s/%s（Windows / Linux）\n' "$EXPORT_ROOT" "$(client_zip_name)"
         fi
         if (( DONE_TS )); then
             printf '\n[Tailscale %s] 服务状态：%s\n' "$TS_INSTALLED_VER" "$(svc_state tailscaled.service)"
@@ -2503,8 +2936,12 @@ write_summary_file() {
         printf '  %d. 在主机商防火墙 / 安全组按上表放行入站端口（UDP 端口按 UDP 协议放行）。\n' "$((n++))"
         printf '  %d. 用 scp / SFTP / WinSCP 下载 %s 中的文件。\n' "$((n++))" "$EXPORT_ROOT"
         if (( DONE_FRP )); then
-            printf '  %d. frp：解压 frp-windows-clients.zip，TARGET 目录放到被访问的电脑，VISITOR 目录放到访问的电脑，\n' "$((n++))"
-            printf '     分别运行 run.bat，创建开机自启计划任务 %s（见各目录中的 使用说明.txt）。\n' "$(py frp-task-name "$NEW_HOST")"
+            printf '  %d. frp：解压 %s，TARGET 目录放到被访问的电脑，VISITOR 目录放到访问的电脑：\n' "$((n++))" "$(client_zip_name)"
+            printf '       Windows：双击 run.bat（自动下载 frpc.exe，创建开机自启计划任务 %s / %s）\n' \
+                "$(client_name TARGET task)" "$(client_name VISITOR task)"
+            printf '       Linux：sudo bash install.sh（自动下载 frpc，安装为服务 %s / %s）\n' \
+                "$(client_name TARGET service)" "$(client_name VISITOR service)"
+            printf '     详见各目录中的 使用说明.txt。\n'
         fi
         if (( DONE_TS && ! TS_TAGGED )); then
             printf '  %d. Tailscale：在 https://login.tailscale.com/admin/machines 为 %s 添加标签 %s，并选择 Disable key expiry。\n' "$((n++))" "$TS_HOSTNAME" "$TS_TAG"
@@ -2531,7 +2968,7 @@ write_summary_file() {
 
 # ----------------------------------------------------------------- 自检 ----
 self_test() {
-    local r
+    local r d a gh task service
     set -Eeuo pipefail
     umask 077
     command -v python3 >/dev/null 2>&1 || die '自检需要 python3（3.11 及以上）。'
@@ -2542,13 +2979,16 @@ self_test() {
     make_helper
     python3 -c 'import sys, tomllib; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die '需要 Python 3.11 及以上。'
     PHASE='自检'
-    SERVER_IP=203.0.113.10; ARCH=amd64; NEW_HOST=test-server
+    SERVER_IP=203.0.113.10; ARCH=amd64; NEW_HOST=test-server; PROJECT=test-proj
     FRPS_PORT=7500; FRP_WEB=1; FRP_WEB_PORT=8000; FRP_WEB_USER=admin
     FRP_WEB_PASSWORD='p@ss "quoted" \ backslash'
-    FRP_TARGET_PORT=3389; FRP_VISITOR_PORT=9969; FRP_FALLBACK=1; FRP_TIMEOUT=10000
+    FRP_TARGET_PORT=3389; FRP_VISITOR_PORT=9969; FRP_MODE=fallback; FRP_TIMEOUT=10000
     FRP_PROTOCOL=quic; FRP_KEEP=1; FRP_STUN=''; FRP_CERT_DAYS=3650; FRP_VERSION=0.72.0
     FRP_TOKEN='token with "quotes" and \ backslash 1234567890'
     FRP_XTCP_KEY=$(openssl rand -hex 32); FRP_STCP_KEY=$(openssl rand -hex 32)
+    FRP_DL=ghfast; GH_PREFIX='https://ghfast.top/'
+    for a in "${CLIENT_ASSETS[@]}"; do CLIENT_SHA[${a%%.*}]=$(openssl rand -hex 32); done
+    gh="https://github.com/fatedier/frp/releases/download/v$FRP_VERSION/"
 
     make_frp_pki "$WORK/frp/pki"
     if openssl verify -CAfile "$WORK/frp/pki/ca.crt" -verify_ip 203.0.113.11 "$WORK/frp/pki/server.crt" >/dev/null 2>&1; then
@@ -2557,23 +2997,87 @@ self_test() {
     [[ ! -e $WORK/frp/pki/ca.key ]] || die '自检异常：CA 私钥没有被删除。'
     build_frp_files 0 "$WORK/frp/stage"
     for r in TARGET VISITOR; do
-        cp "$WORK/frp/pki/ca.crt" "$WORK/frp/stage/clients/$r/ca.crt"
-        for f in frpc.toml run.bat uninstall.bat install-task.ps1 使用说明.txt ca.crt; do
-            [[ -s $WORK/frp/stage/clients/$r/$f ]] || die "自检异常：缺少 $r/$f"
+        d=$WORK/frp/stage/clients/$r
+        cp "$WORK/frp/pki/ca.crt" "$d/ca.crt"
+        for f in frpc.toml run.bat uninstall.bat install-task.ps1 install.sh 使用说明.txt ca.crt; do
+            [[ -s $d/$f ]] || die "自检异常：缺少 $r/$f"
         done
+        bash -n "$d/install.sh" || die "自检异常：$r/install.sh 语法错误。"
+        task=$(client_name "$r" task); service=$(client_name "$r" service)
+        [[ $task == "frpc-test-proj-${r,,}-autostart" && $service == "frpc-test-proj-${r,,}" ]] \
+            || die "自检异常：$r 的计划任务 / 服务名称不正确。"
+        grep -qF "\$TaskName = '$task'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
+        grep -qF "\$TaskDesc = 'frpc $r：项目 test-proj（" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务描述不正确。"
+        grep -qF "\$Version  = '$FRP_VERSION'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 版本不正确。"
+        grep -qF "'amd64' = '${CLIENT_SHA[windows_amd64]}'; 'arm64' = '${CLIENT_SHA[windows_arm64]}'" "$d/install-task.ps1" \
+            || die "自检异常：$r/install-task.ps1 缺少 SHA256。"
+        grep -qF "\$Bases    = @('${GH_PREFIX}${gh}', '$gh')" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 下载地址不正确。"
+        grep -qxF "SERVICE=$service" "$d/install.sh" || die "自检异常：$r/install.sh 服务名称不正确。"
+        grep -qxF "BASES=(${GH_PREFIX}${gh} $gh)" "$d/install.sh" || die "自检异常：$r/install.sh 下载地址不正确。"
+        grep -qF "amd64)  printf '%s' ${CLIENT_SHA[linux_amd64]} ;;" "$d/install.sh" || die "自检异常：$r/install.sh 缺少 SHA256。"
+        grep -qF "$task" "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
+        grep -qF 'C:\frpc\test-proj' "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 中的 Windows 路径不正确。"
     done
+    grep -qxF 'LOW_PORT=0' "$WORK/frp/stage/clients/VISITOR/install.sh" || die '自检异常：VISITOR 低端口标记不正确。'
+    # 编码与换行：PowerShell 与说明文件为 UTF-8 BOM + CRLF；bat 为纯 ASCII + CRLF；install.sh 为 LF
+    python3 - "$WORK/frp/stage" <<'PY_CHECK'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for role in ('TARGET', 'VISITOR'):
+    d = root / 'clients' / role
+    for name in ('install-task.ps1', '使用说明.txt'):
+        if not (d / name).read_bytes().startswith(b'\xef\xbb\xbf'):
+            sys.exit('自检异常：%s/%s 缺少 UTF-8 BOM' % (role, name))
+    for name in ('install-task.ps1', 'run.bat', 'uninstall.bat', '使用说明.txt'):
+        b = (d / name).read_bytes()
+        if b.count(b'\n') != b.count(b'\r\n'):
+            sys.exit('自检异常：%s/%s 不是 CRLF 换行' % (role, name))
+    for name in ('run.bat', 'uninstall.bat'):
+        (d / name).read_bytes().decode('ascii')
+    if b'\r' in (d / 'install.sh').read_bytes():
+        sys.exit('自检异常：%s/install.sh 含 CR' % role)
+PY_CHECK
     py zip "$WORK/frp/stage/clients" "$WORK/clients.zip"
-    py zip-check "$WORK/clients.zip" TARGET/frpc.toml VISITOR/frpc.toml TARGET/run.bat VISITOR/uninstall.bat VISITOR/install-task.ps1
-    [[ $(py frp-task-name "$NEW_HOST") == frpc-test-server-autostart ]] || die '自检异常：计划任务名称不正确。'
-    [[ $(py frp-task-name 'a.b_c-') == frpc-a.b-c-autostart ]] || die '自检异常：计划任务名称未过滤非法字符。'
-    for r in TARGET VISITOR; do
-        grep -qF "\$TaskName = 'frpc-test-server-autostart'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
-            || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
-        grep -qF "\$TaskDesc = 'frpc $r：服务器 test-server（" "$WORK/frp/stage/clients/$r/install-task.ps1" \
-            || die "自检异常：$r/install-task.ps1 计划任务描述不正确。"
-        grep -q "frpc-test-server-autostart" "$WORK/frp/stage/clients/$r/使用说明.txt" \
-            || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
+    py zip-check "$WORK/clients.zip" TARGET/install.sh VISITOR/install.sh TARGET/install-task.ps1 VISITOR/使用说明.txt
+    python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); sys.exit(0 if (z.getinfo("TARGET/install.sh").external_attr >> 16) & 0o111 else 1)' \
+        "$WORK/clients.zip" || die '自检异常：ZIP 中的 install.sh 没有执行权限。'
+    [[ $(client_zip_name) == frp-clients-test-proj.zip ]] || die '自检异常：客户端包文件名不正确。'
+
+    # 下载地址：所选来源在前，GitHub 官方兜底
+    FRP_DL=github; GH_PREFIX=''
+    [[ $(frp_client_bases) == "$gh" ]] || die '自检异常：GitHub 下载地址不正确。'
+    FRP_DL=nju
+    [[ $(frp_client_bases) == "$FRP_NJU/v$FRP_VERSION/"$'\n'"$gh" ]] || die '自检异常：南京大学镜像下载地址不正确。'
+    # 未取得官方 SHA256 时仍可生成（安装脚本提示手动放入 frpc）
+    for a in "${CLIENT_ASSETS[@]}"; do CLIENT_SHA[${a%%.*}]=''; done
+    build_frp_files 0 "$WORK/frp/nosha"
+    grep -qF "'amd64' = ''" "$WORK/frp/nosha/clients/TARGET/install-task.ps1" || die '自检异常：缺少 SHA256 时的安装脚本不正确。'
+    bash -n "$WORK/frp/nosha/clients/TARGET/install.sh" || die '自检异常：缺少 SHA256 时 install.sh 语法错误。'
+    ! printf '%s\0' mode stcp project 'bad name' | py build-frp "$WORK/frp/bad" 2>/dev/null || die '自检异常：非法项目名称被接受。'
+
+    # 项目名称与导出目录
+    [[ $(label_clean 'My VPS_01!') == My-VPS-01 ]] || die '自检异常：项目名称清理不正确。'
+    [[ $(label_clean '...') == server ]] || die '自检异常：空项目名称未使用默认值。'
+    label_valid node-01 || die '自检异常：合法项目名称被拒绝。'
+    ! label_valid 'bad;name' || die '自检异常：非法项目名称被接受。'
+    ! label_valid '-bad' || die '自检异常：以连字符开头的项目名称被接受。'
+    install -d "$WORK/root/mine" "$WORK/root/other"
+    : > "$WORK/root/mine/$EXPORT_MARK"
+    project_dir_free new "$WORK/root" || die '自检异常：不存在的导出目录被拒绝。'
+    project_dir_free mine "$WORK/root" || die '自检异常：本脚本的导出目录被拒绝。'
+    ! project_dir_free other "$WORK/root" || die '自检异常：其它程序的目录被当成导出目录。'
+
+    # 两种连接方式：build-frp 内部按模式核对代理与访问者；另核对错配时会被拒绝
+    FRP_STUN='stun.example.com:3478'
+    for FRP_MODE in fallback stcp; do
+        build_frp_files 0 "$WORK/frp/mode-$FRP_MODE"
     done
+    FRP_MODE=fallback; FRP_STUN=''
+    ! py frp-check "$WORK/frp/mode-fallback" stcp 2>/dev/null || die '自检异常：fallback 配置被当成 stcp 通过。'
+    ! py frp-check "$WORK/frp/mode-stcp" fallback 2>/dev/null || die '自检异常：stcp 配置被当成 fallback 通过。'
+    ! printf '%s\0' mode xtcp | py build-frp "$WORK/frp/mode-bad" 2>/dev/null || die '自检异常：未知连接方式被接受。'
+    grep -q 'bindPort = 9969' "$WORK/frp/mode-stcp/clients/VISITOR/frpc.toml" || die '自检异常：stcp 访问端未监听本机端口。'
+    grep -q '强制经 VPS 中转' "$WORK/frp/mode-stcp/clients/VISITOR/使用说明.txt" || die '自检异常：stcp 使用说明未写入连接方式。'
 
     DERP_CERT_DAYS=3650
     make_derp_cert "$WORK/derp/cert"
@@ -2603,8 +3107,7 @@ self_test() {
     py hostname-valid 'node-01' || die '自检异常：合法主机名被拒绝。'
     ! py hostname-valid 'bad;name' || die '自检异常：非法主机名被接受。'
     py stun-valid 'stun.example.com:3478' || die '自检异常：STUN 地址校验失败。'
-    [[ $(py ports '22, 2222,22') == '22,2222' ]] || die '自检异常：端口解析不正确。'
-    ok '自检通过：frp 证书与配置、Windows 客户端文件、DERP 证书指纹、Tailscale ACL、hosts 与输入校验。'
+    ok '自检通过：frp 证书与两种连接方式的配置、Windows / Linux 客户端安装脚本、项目名称与导出目录、DERP 证书指纹、Tailscale ACL、hosts 与输入校验。'
     printf '自检不修改系统，不测试网络连通性。\n'
 }
 
@@ -2640,13 +3143,13 @@ main() {
     scan_offline
 
     PHASE='收集部署选项'
+    collect_project
     collect_hostname
     collect_components
     if (( WANT_FRP || WANT_DERP )); then ensure_server_ip; fi
     if (( WANT_FRP )); then collect_frp; fi
     if (( WANT_TS )); then collect_tailscale; fi
     if (( WANT_DERP )); then collect_derp; fi
-    SSH_PORTS_SHOW=$(detect_ssh_ports)
 
     show_summary
     if ! yesno '开始部署？' y; then
