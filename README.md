@@ -117,7 +117,7 @@ tailscale status | grep peer-relay   # 经本机中继时可见
 |------|------|
 | frp（服务端与客户端） | GitHub 官方、南京大学镜像（仅最新版）、`ghfast.top`、`gh-proxy.com`、自定义加速前缀 |
 | Go（编译 derper） | `go.dev`、`golang.google.cn`、中科大镜像、南京大学镜像、自定义 |
-| GOPROXY | `proxy.golang.org`、`goproxy.cn`、`goproxy.io`、自定义 |
+| Go 模块（GOPROXY） | 默认 `proxy.golang.org`（Go 官方）、不经代理（direct，需要 git）、`goproxy.cn`、`goproxy.io`、自定义 |
 | Tailscale | 官方 APT 软件源、官方静态包 |
 
 在线下载均校验官方 SHA256（Go 模块经官方校验数据库校验）。服务器无法访问时，把下列文件放在 `deploy.sh` 同一目录，启动时自动识别（离线包不做来源校验）：
@@ -184,4 +184,4 @@ frp 客户端：Windows 运行 `uninstall.bat`；Linux 执行 `sudo bash install
 
 **frp 的 STUN**：仅「P2P 优先」方式使用。XTCP 探测 NAT 需要支持 RFC 5780 的 STUN 服务器；Tailscale DERP 的 STUN 不支持，不能填给 frp，未指定时使用 frp 内置默认值。
 
-**derper 编译失败**：编译时需要访问所选的 GOPROXY，失败时可按提示重试或改用其它代理。
+**derper 编译失败**：编译时需要下载 Go 模块，失败时可按提示重试；中国大陆服务器无法访问 `proxy.golang.org`，重新部署时改选 `goproxy.cn`。
