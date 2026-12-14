@@ -9,12 +9,14 @@
 #       bash deploy.sh --self-test   只在临时目录生成配置并自检，不修改系统
 #       bash deploy.sh --help
 #
-#   原则：不执行 apt upgrade；不修改 SSH 配置与防火墙规则（系统加固请用 server-hardening）；
-#         所有密钥只写入本机与导出目录。
+#   原则：不执行 apt upgrade；不修改 SSH 配置（系统加固请用 server-hardening）；
+#         本机 UFW 已启用时只放行所部署组件的端口；所有密钥只写入本机与导出目录。
 # =============================================================================
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LOCK_FILE=/run/lock/deploy-frp-tailscale.lock
+# 本脚本添加的 UFW 规则带注释「frp-tailscale-deploy:组件」，重新部署时按它删除旧规则
+UFW_TAG=frp-tailscale-deploy
 TS_MIN_RELAY=1.86.0
 # 导出目录为 /root/<项目名称>；目录内的标记文件表示由本脚本创建，重新部署时可以覆盖
 EXPORT_MARK=.deploy-export
@@ -24,8 +26,8 @@ CLIENT_ASSETS=(windows_amd64.zip windows_arm64.zip linux_amd64.tar.gz linux_arm6
 # ---------------------------------------------------------------- 全局状态 ----
 WORK=""; HELPER=""
 POLICY_ACTIVE=0; POLICY_HAD=0
-PHASE='初始化'; STEP_NO=0
-FW_LINES=(); CLAIMED=()
+PHASE='初始化'
+FW_LINES=(); CLAIMED=(); FW_COMP=""; UFW_OPENED=()
 APT_OPTS=(-o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 APT_UPDATED=0
 ARCH=""; CODENAME=""; OS_NAME=""; SERVER_IP=""
@@ -59,39 +61,44 @@ DERP_REGION_ID=0; DERP_REGION_CODE=""; DERP_REGION_NAME=""; DERP_OMIT=0; DERP_IP
 DERP_CERTNAME=""; DERP_USER=derper
 
 # ----------------------------------------------------------------- 输出交互 ----
-# 颜色约定：问题（需要输入）黄色；分段标题青色；完成绿色；注意紫色；错误红色。
-C_Q=$'\033[1;33m'; C_0=$'\033[0m'
+# 输出风格：[信息] 蓝、[完成] 绿、[注意] 黄、[错误] 红；「==> 标题」为步骤；「? 」开头为需要输入
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'; BOLD=$'\033[1m'; NC=$'\033[0m'
 LINE='------------------------------------------------------------'
-banner() { printf '\n\033[1;36m%s\n  %s\n%s\033[0m\n' "${LINE//-/=}" "$*" "${LINE//-/=}"; }
-title() { printf '\n\033[1;36m%s\n  %s\n%s\033[0m\n' "$LINE" "$*" "$LINE"; }
-step()  { STEP_NO=$((STEP_NO + 1)); title "第 ${STEP_NO} 步：$*"; }
-sub()   { printf '\n\033[1;36m[%s]\033[0m\n' "$*"; }
-note()  { printf '[信息] %s\n' "$*"; }
+banner() { printf '\n%s%s==\n   %s\n%s==%s\n' "$BOLD" "${LINE//-/=}" "$*" "${LINE//-/=}" "$NC"; }
+step()  { printf '\n%s==> %s%s\n' "$BLUE$BOLD" "$*" "$NC"; }
+sub()   { printf '\n  %s：\n' "$*"; }
+# hint 文本：步骤内的说明（缩进两格，不带标签）
+hint()  { printf '  %s\n' "$*"; }
+note()  { printf '%s %s\n' "${BLUE}[信息]${NC}" "$*"; }
+# 摘要框：frame_open 标题 [颜色]、frame_close [颜色]
+frame_open()  { printf '\n%s==================== %s ====================%s\n' "${2:-$BOLD}" "$1" "$NC"; }
+frame_close() { printf '%s==================================================%s\n' "${1:-$BOLD}" "$NC"; }
 # recommend 第一行 [后续行...]：显示推荐的默认设置
 recommend() {
     local l
-    printf '\033[36m[推荐]\033[0m %s\n' "$1"; shift
+    printf '%s %s\n' "${BLUE}[推荐]${NC}" "$1"; shift
     for l in "$@"; do printf '       %s\n' "$l"; done
 }
-ok()    { printf '\033[1;32m[完成]\033[0m %s\n' "$*"; }
-warn()  { printf '\033[1;35m[注意]\033[0m %s\n' "$*" >&2; }
-die()   { printf '\n\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+ok()    { printf '%s %s\n' "${GREEN}[完成]${NC}" "$*"; }
+warn()  { printf '%s %s\n' "${YELLOW}[注意]${NC}" "$*" >&2; }
+die()   { printf '%s %s\n' "${RED}[错误]${NC}" "$*" >&2; exit 1; }
 
-# 读取一行输入，提示文字为黄色
+# 读取一行输入，提示以「? 」开头
 read_q() {
     local __dest=$1 __prompt=$2 __hidden=${3-}
     if [[ $__hidden == hidden ]]; then
-        IFS= read -r -s -p "${C_Q}${__prompt}${C_0}" "$__dest" || die '输入已中断。'
+        IFS= read -r -s -p "$BOLD?$NC ${__prompt}" "$__dest" || die '输入已中断。'
         printf '\n'
     else
-        IFS= read -r -p "${C_Q}${__prompt}${C_0}" "$__dest" || die '输入已中断。'
+        IFS= read -r -p "$BOLD?$NC ${__prompt}" "$__dest" || die '输入已中断。'
     fi
 }
 
 ask() {
     local __dest=$1 __prompt=$2 __default=${3-} __reply
     if [[ -n $__default ]]; then
-        read_q __reply "$__prompt [$__default]: "
+        read_q __reply "$__prompt [默认: $__default]: "
     else
         read_q __reply "$__prompt: "
     fi
@@ -115,7 +122,7 @@ yesno() {
         case ${__reply:-$__default} in
             y|Y|yes|YES|是) return 0 ;;
             n|N|no|NO|否) return 1 ;;
-            *) printf '请输入 y 或 n。\n' ;;
+            *) warn '请输入 y 或 n' ;;
         esac
     done
 }
@@ -128,7 +135,7 @@ ask_int() {
             printf -v "$__dest" '%s' "$((10#$__value))"
             return 0
         fi
-        printf '请输入 %s～%s 之间的整数。\n' "$__min" "$__max"
+        warn "请输入 ${__min}～${__max} 之间的整数"
     done
 }
 
@@ -138,12 +145,12 @@ choose_key() {
     local -a __keys=() __labels=()
     local __i __def=1 __n
     while (( $# >= 2 )); do __keys+=("$1"); __labels+=("$2"); shift 2; done
-    printf '\n%s%s%s\n' "$C_Q" "$__title" "$C_0"
+    printf '  %s\n' "$__title"
     for __i in "${!__keys[@]}"; do
-        printf '  %d) %s\n' "$((__i + 1))" "${__labels[__i]}"
+        printf '    %d) %s\n' "$((__i + 1))" "${__labels[__i]}"
         if [[ ${__keys[__i]} == "$__defkey" ]]; then __def=$((__i + 1)); fi
     done
-    ask_int __n '请输入编号' "$__def" 1 "${#__keys[@]}"
+    ask_int __n '请选择' "$__def" 1 "${#__keys[@]}"
     printf -v "$__dest" '%s' "${__keys[__n - 1]}"
 }
 
@@ -157,9 +164,9 @@ pick_file() {
         note "使用：${__files[0]##*/}"
         return 0
     fi
-    printf '\n%s%s%s\n' "$C_Q" "$__title" "$C_0"
-    for __i in "${!__files[@]}"; do printf '  %d) %s\n' "$((__i + 1))" "${__files[__i]##*/}"; done
-    ask_int __n '请输入编号（默认最新）' "${#__files[@]}" 1 "${#__files[@]}"
+    printf '  %s\n' "$__title"
+    for __i in "${!__files[@]}"; do printf '    %d) %s\n' "$((__i + 1))" "${__files[__i]##*/}"; done
+    ask_int __n '请选择（默认最新）' "${#__files[@]}" 1 "${#__files[@]}"
     printf -v "$__dest" '%s' "${__files[__n - 1]}"
 }
 
@@ -186,7 +193,8 @@ yn() { if (( $1 )); then printf '是'; else printf '否'; fi; }
 ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]; }
 
 # ------------------------------------------------------------ 端口与放行清单 ----
-fw_add() { FW_LINES+=("$1|$2|$3|$4"); }
+# fw_add 协议 端口 必须|建议 用途：记入放行清单（所属组件取自 FW_COMP）
+fw_add() { FW_LINES+=("$1|$2|$3|$4|$FW_COMP"); }
 
 port_claimed() {
     local key="$1:$2" k
@@ -239,15 +247,16 @@ ask_port() {
 }
 
 firewall_text() {
-    local l proto port need purpose
-    printf '主机商防火墙 / 安全组需放行的入站规则：\n'
+    local l proto port need purpose comp udp=0
+    printf '  主机商防火墙 / 安全组需放行的入站规则：\n'
     printf '  %-6s %-7s %s\n' 'PROTO' 'PORT' '要求 / 用途'
     if (( ${#FW_LINES[@]} == 0 )); then
         printf '  （无）\n'
     fi
     for l in "${FW_LINES[@]}"; do
-        IFS='|' read -r proto port need purpose <<<"$l"
+        IFS='|' read -r proto port need purpose comp <<<"$l"
         printf '  %-6s %-7s %s：%s\n' "$proto" "$port" "$need" "$purpose"
+        if [[ $proto == UDP ]]; then udp=1; fi
     done
     if (( WANT_DERP )); then
         printf '  %-6s %-7s %s\n' 'ICMP' '-' '必须：DERP 需要（入站与出站）'
@@ -258,19 +267,57 @@ firewall_text() {
     if (( WANT_DERP )) && [[ $DERP_IPV6 != none ]]; then
         printf '  DERP 的端口与 ICMP 需同时放行 IPv6（%s）。\n' "$DERP_IPV6"
     fi
-    printf '  UDP 端口须按 UDP 协议放行。\n'
+    if (( udp )); then printf '  UDP 端口须按 UDP 协议放行。\n'; fi
 }
 
 detect_local_firewall() {
     local u
     local -a active=()
-    for u in ufw firewalld nftables; do
+    if ufw_active; then
+        note '本机 UFW 已启用：各组件部署完成后，自动放行上表中的 TCP / UDP 端口。'
+    fi
+    for u in firewalld nftables; do
         if systemctl is-active --quiet "$u.service" 2>/dev/null; then active+=("$u"); fi
     done
     if (( ${#active[@]} )); then
-        warn "本机防火墙 ${active[*]} 正在运行，请确认上述端口已放行（本脚本不修改本机防火墙）。"
+        warn "本机防火墙 ${active[*]} 正在运行，请确认上述端口已放行（本脚本只自动处理 UFW）。"
     fi
     return 0
+}
+
+ufw_active() { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; }
+
+# ufw_ports 组件(frp|ts|derp)：该组件需要放行的端口（ufw 写法：端口/协议）
+ufw_ports() {
+    local l proto port need purpose comp
+    for l in "${FW_LINES[@]}"; do
+        IFS='|' read -r proto port need purpose comp <<<"$l"
+        if [[ $comp == "$1" ]]; then printf '%s/%s\n' "$port" "${proto,,}"; fi
+    done
+}
+
+# ufw_remove_ours 组件：删除本脚本先前为该组件添加的 UFW 规则（按注释识别）
+ufw_remove_ours() {
+    local rule
+    if ! command -v ufw >/dev/null 2>&1; then return 0; fi
+    while read -r rule; do
+        ufw delete allow "$rule" >/dev/null 2>&1 || true
+    done < <(ufw show added 2>/dev/null | sed -nE "s/^ufw allow ([0-9]+\/(tcp|udp)) comment '${UFW_TAG}:$1'$/\1/p")
+}
+
+# setup_ufw 组件：UFW 已启用时放行该组件的端口；先删除以前的规则，端口变化后不留旧规则
+setup_ufw() {
+    local p t="" proto
+    if ! ufw_active; then return 0; fi
+    ufw_remove_ours "$1"
+    while read -r p; do
+        [[ -n $p ]] || continue
+        ufw allow "$p" comment "$UFW_TAG:$1" >/dev/null
+        proto=${p#*/}
+        UFW_OPENED+=("${proto^^} ${p%/*}")
+        t+="${t:+、}${proto^^} ${p%/*}"
+    done < <(ufw_ports "$1")
+    if [[ -n $t ]]; then ok "本机 UFW 已放行：$t"; fi
 }
 
 # ------------------------------------------------------------------ 清理 ----
@@ -300,7 +347,7 @@ on_exit() {
 }
 
 fail_trap() {
-    printf '\n\033[1;31m[错误]\033[0m 阶段「%s」在脚本第 %s 行出错（状态码 %s）。\n' "$PHASE" "$2" "$1" >&2
+    printf '%s 阶段「%s」在脚本第 %s 行出错（状态码 %s）。\n' "${RED}[错误]${NC}" "$PHASE" "$2" "$1" >&2
     printf '（为避免泄露密钥，不显示出错命令；请查看上方输出。）\n' >&2
     exit "$1"
 }
@@ -995,9 +1042,10 @@ sha_of() {
     esac
 }
 
-ok()   { printf '\033[1;32m[完成]\033[0m %s\n' "$*"; }
-note() { printf '[信息] %s\n' "$*"; }
-die()  { printf '\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+ok()   { printf '\033[0;32m[完成]\033[0m %s\n' "$*"; }
+note() { printf '\033[0;34m[信息]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[注意]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[0;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die '请用 root 运行：sudo bash install.sh'
 [[ -d /run/systemd/system ]] || die '需要由 systemd 管理的系统。'
@@ -1048,13 +1096,13 @@ else
             if curl -fL --retry 2 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
                    --proto '=https' --proto-redir '=https' --progress-bar -o "$TMP/frp.tar.gz" "${base}${NAME}.tar.gz"; then
                 if [[ $(sha256sum "$TMP/frp.tar.gz" | awk '{print $1}') == "$WANT" ]]; then break 2; fi
-                printf 'SHA256 校验失败（下载不完整或文件被篡改），已丢弃。\n' >&2
+                warn 'SHA256 校验失败（下载不完整或文件被篡改），已丢弃。'
             else
-                printf '下载失败。\n' >&2
+                warn '下载失败。'
             fi
         done
-        printf '所有下载地址都失败了，请检查本机网络。\n' >&2
-        read -r -p '重试？[Y/n] ' reply || reply=n
+        warn '所有下载地址都失败了，请检查本机网络。'
+        read -r -p $'\033[1m?\033[0m 重试？ [Y/n]: ' reply || reply=n
         if [[ $reply =~ ^[nN] ]]; then die '已取消。'; fi
     done
     ok 'SHA256 校验通过'
@@ -1165,7 +1213,7 @@ def client_doc(role, c, mode_text, has_exe):
         '项目名称：%s；frp 版本：%s（安装时自动下载，并校验官方 SHA256）' % (c['project'], ver),
         '',
         '【Windows】',
-        '1. 把整个文件夹放到固定位置，例如 C:\\frpc\\%s（安装后不要移动或删除）。' % c['project'],
+        '1. 把整个文件夹放到固定位置，例如 C:\\frpc\\%s-%s（安装后不要移动或删除）。' % (c['project'], role.lower()),
         '2. 双击 run.bat，在授权窗口中选择「是」。脚本会：',
         '   - 下载 frpc.exe 并校验 SHA256（本目录已有同版本 frpc.exe 时跳过）；',
         '   - 创建开机自启计划任务「%s」，以 LocalService 身份在后台运行。' % task,
@@ -1314,8 +1362,9 @@ def build_frp(root, c):
 
     root.mkdir(parents=True, exist_ok=True)
     write_text(root / 'frps.toml', frps)
+    wait_text = ('%d 秒' % (c['timeout'] // 1000)) if c['timeout'] % 1000 == 0 else ('%d 毫秒' % c['timeout'])
     mode_text = {
-        'fallback': 'P2P 打洞（XTCP）优先，%d 毫秒未连通则改走 VPS 中转（STCP）' % c['timeout'],
+        'fallback': 'P2P 打洞（XTCP）优先，%s未连通则改走 VPS 中转（STCP）' % wait_text,
         'stcp': '强制经 VPS 中转（STCP），不打洞',
     }[mode]
 
@@ -1842,8 +1891,8 @@ collect_project() {
     local def
     step '项目名称'
     def=$(label_clean "$(hostnamectl --static 2>/dev/null || hostname 2>/dev/null || true)")
-    note "项目名称用于导出目录 /root/<项目名称>，以及客户端的计划任务 / 服务名称（例如 frpc-${def}-target）。"
-    note '多台 VPS 使用不同的项目名称，客户端可在同一台电脑上并存。'
+    hint "项目名称用于导出目录 /root/<项目名称>、客户端包文件名和客户端的计划任务 / 服务名称（例如 frpc-${def}-target）。"
+    hint '多台 VPS 使用不同的项目名称，客户端可在同一台电脑上并存。'
     while :; do
         ask PROJECT '项目名称（字母、数字、点、连字符，最多 40 位）' "$def"
         if ! label_valid "$PROJECT"; then
@@ -1906,10 +1955,11 @@ ensure_server_ip() {
         note "网卡上找到公网地址：$cand"
     else
         note '网卡上无公网 IPv4（1:1 NAT），查询出口地址。'
-        for url in https://api.ipify.org https://ipv4.icanhazip.com; do
-            v=$(curl --noproxy '*' -4 -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null || true)
-            v=${v//[$'\r\n ']/}
-            if py ipv4 "$v"; then cand=$v; break; fi
+        # 多个来源依次尝试；4.ipw.cn、myip.ipip.net 在中国大陆可用
+        for url in https://api.ipify.org https://4.ipw.cn https://myip.ipip.net https://ipv4.icanhazip.com; do
+            v=$(curl --noproxy '*' -4 -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null \
+                | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1 || true)
+            if [[ -n $v ]] && py ipv4 "$v"; then cand=$v; break; fi
         done
         if [[ -n $cand ]]; then note "查询结果：$cand"; else warn '查询失败，请手动输入。'; fi
     fi
@@ -1924,6 +1974,7 @@ collect_frp() {
     local def base sel
     local -a args=()
     step 'frp 服务端与客户端'
+    FW_COMP=frp
 
     sub '安装包'
     FRP_DL=""; GH_PREFIX=""; FRP_VERSION=""; FRP_LOCAL=""
@@ -1945,13 +1996,17 @@ collect_frp() {
     fi
 
     sub '客户端'
-    note '客户端包内含 Windows / Linux 安装脚本：在两端电脑上运行后，自动下载与服务端同版本的 frpc'
-    note '（校验官方 SHA256），并安装为开机自启的后台服务。'
+    hint '客户端包内含 Windows / Linux 安装脚本，在两端电脑上运行即可安装。'
+    hint '安装脚本自动下载与服务端同版本的 frpc（校验官方 SHA256），并设为开机自启。'
     if [[ -z $FRP_DL ]]; then
         choose_key sel '客户端下载 frpc 的来源（失败时改用 GitHub 官方）：' github "${FRP_SOURCES[@]}"
         set_frp_dl "$sel"
     else
-        note "客户端使用同一下载来源（$(frp_dl_desc)），失败时改用 GitHub 官方。"
+        if [[ $FRP_DL == github ]]; then
+            note '客户端同样从 GitHub 官方下载。'
+        else
+            note "客户端使用同一下载来源（$(frp_dl_desc)），失败时改用 GitHub 官方。"
+        fi
     fi
     FRP_WIN_SRC=download; FRP_WIN_LOCAL=""; FRP_WIN_VERSION=""
     if (( ${#OFF_FRP_WIN[@]} )); then
@@ -1978,7 +2033,7 @@ collect_frp() {
     FRP_WEB=0
     if yesno '启用 frp WebUI 管理面板（HTTPS）？' y; then
         FRP_WEB=1
-        ask_port FRP_WEB_PORT 'frp WebUI 端口' 8000 TCP open
+        ask_port FRP_WEB_PORT 'frp WebUI 端口' 8000 TCP suggest
         while :; do
             ask FRP_WEB_USER 'WebUI 用户名' admin
             if [[ -n $FRP_WEB_USER && ! $FRP_WEB_USER =~ [[:cntrl:][:space:]] ]]; then break; fi
@@ -1995,8 +2050,8 @@ collect_frp() {
     ask_port FRP_VISITOR_PORT 'VISITOR（访问端）本机监听端口' 9969 TCP client
 
     sub '连接方式'
-    note 'P2P 打洞：两端电脑直接连接，速度快、不占服务器带宽，但部分网络（如对称型 NAT）打不通。'
-    note 'VPS 中转：流量全部经服务器转发，任何网络都能连，速度受服务器带宽限制。'
+    hint 'P2P 打洞：两端电脑直接连接，速度快、不占服务器带宽，但部分网络（如对称型 NAT）打不通。'
+    hint 'VPS 中转：流量全部经服务器转发，任何网络都能连，速度受服务器带宽限制。'
     choose_key FRP_MODE 'frp 连接方式：' fallback \
         fallback 'P2P 打洞优先，打不通时自动改走 VPS 中转（推荐）' \
         stcp     '强制经 VPS 中转（不打洞）'
@@ -2052,7 +2107,13 @@ collect_frp() {
 
 frp_mode_desc() {
     case $FRP_MODE in
-        fallback) printf 'P2P 打洞优先，%s 毫秒未打通改走 VPS 中转' "$FRP_TIMEOUT" ;;
+        fallback)
+            if (( FRP_TIMEOUT % 1000 == 0 )); then
+                printf 'P2P 打洞优先，%s 秒未打通改走 VPS 中转' "$((FRP_TIMEOUT / 1000))"
+            else
+                printf 'P2P 打洞优先，%s 毫秒未打通改走 VPS 中转' "$FRP_TIMEOUT"
+            fi
+            ;;
         stcp)     printf '强制经 VPS 中转（不打洞）' ;;
     esac
 }
@@ -2066,6 +2127,7 @@ collect_tailscale() {
     local base other
     local -a args=()
     step 'Tailscale 节点'
+    FW_COMP=ts
 
     sub '安装'
     args+=(apt '官方 APT 软件源 pkgs.tailscale.com（推荐）')
@@ -2090,7 +2152,7 @@ collect_tailscale() {
     ask_port TS_PORT 'tailscaled 直连端口' 41641 UDP suggest
 
     sub '登录'
-    note "本机以标签 $TS_TAG 登录；登录前须在 tailnet 策略的 tagOwners 中定义 $TS_TAG（见 README）。"
+    hint "本机以标签 $TS_TAG 登录；登录前须在 tailnet 策略的 tagOwners 中定义 $TS_TAG（见 README）。"
     TS_LOGIN=url; TS_AUTHKEY=""
     choose_key TS_LOGIN '登录方式：' url \
         url '浏览器登录（显示登录链接）' \
@@ -2136,7 +2198,8 @@ collect_derp() {
     local def code sel v6
     local -a args=()
     step '自建 DERP 中继'
-    note 'derper 在本机编译（与 Tailscale 同版本），需要下载 Go 与 Go 模块。'
+    FW_COMP=derp
+    hint 'derper 在本机编译（与 Tailscale 同版本），需要下载 Go 与 Go 模块。'
 
     sub 'Go 编译环境'
     GO_SRC=online; GO_BASE=""; GO_LOCAL=""; KEEP_GO=0
@@ -2162,7 +2225,7 @@ collect_derp() {
             done
             ;;
     esac
-    note 'Go 模块（编译 derper 需要的依赖）的下载方式；无论选哪种，模块都经 Go 官方校验数据库校验。'
+    hint 'Go 模块是编译 derper 需要的依赖；无论选哪种下载方式，都经 Go 官方校验数据库校验。'
     choose_key sel 'Go 模块下载方式（GOPROXY）：' official \
         official  '默认：proxy.golang.org（Go 官方，不做任何设置时 Go 就用它）' \
         direct    '不经代理：直接从各依赖的源码仓库下载（需要 git，较慢）' \
@@ -2197,7 +2260,7 @@ collect_derp() {
     sub '区域'
     code=${NEW_HOST,,}
     if [[ ! $code =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then code=""; fi
-    ask_int DERP_REGION_ID 'RegionID（900～999）' '' 900 999
+    ask_int DERP_REGION_ID 'RegionID（900～999，多台 VPS 不能重复）' 900 900 999
     while :; do
         ask DERP_REGION_CODE 'RegionCode（小写字母、数字、连字符，最多 32 位）' "$code"
         if [[ $DERP_REGION_CODE =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then break; fi
@@ -2221,12 +2284,13 @@ collect_derp() {
 
 show_summary() {
     local frp_desc win_desc ts_desc go_desc web_desc login_desc relay_desc
-    step '确认部署内容'
+    frame_open '配置摘要'
     case $FRP_SRC in
         local) frp_desc="离线包 ${FRP_LOCAL##*/}" ;;
         *)     frp_desc="在线下载最新版本（$(frp_dl_desc)）" ;;
     esac
-    win_desc="安装时自行下载（$(frp_dl_desc)，失败时改用 GitHub 官方）"
+    win_desc="安装时自行下载（$(frp_dl_desc)）"
+    if [[ $FRP_DL != github ]]; then win_desc="安装时自行下载（$(frp_dl_desc)，失败时改用 GitHub 官方）"; fi
     if [[ $FRP_WIN_SRC == local ]]; then win_desc="Windows 附带离线包 ${FRP_WIN_LOCAL##*/}；Linux 安装时自行下载"; fi
     case $TS_SRC in
         apt)   ts_desc='官方 APT 软件源' ;;
@@ -2245,43 +2309,43 @@ show_summary() {
     if (( RELAY_ENABLE )); then relay_desc="开启，UDP $RELAY_PORT"; fi
 
     sub '系统'
-    printf '  项目名称：%s；导出目录：%s\n' "$PROJECT" "$EXPORT_ROOT"
+    printf '  项目名称     : %s；导出目录：%s\n' "$PROJECT" "$EXPORT_ROOT"
     if (( CHANGE_HOST )); then
-        printf '  主机名：%s → %s\n' "$CURRENT_HOST" "$NEW_HOST"
+        printf '  主机名       : %s → %s\n' "$CURRENT_HOST" "$NEW_HOST"
     else
-        printf '  主机名：%s（不修改）\n' "$CURRENT_HOST"
+        printf '  主机名       : %s（不修改）\n' "$CURRENT_HOST"
     fi
-    if [[ -n $SERVER_IP ]]; then printf '  公网 IPv4：%s\n' "$SERVER_IP"; fi
+    if [[ -n $SERVER_IP ]]; then printf '  公网 IPv4    : %s\n' "$SERVER_IP"; fi
     if (( WANT_FRP )); then
         sub 'frp'
-        printf '  服务端安装包：%s\n' "$frp_desc"
-        printf '  客户端 frpc：%s\n' "$win_desc"
-        printf '  frps：TCP %s；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
-        printf '  TARGET 共享本机 TCP %s → VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
-        printf '  连接方式：%s\n' "$(frp_mode_desc)"
+        printf '  服务端安装包 : %s\n' "$frp_desc"
+        printf '  客户端 frpc  : %s\n' "$win_desc"
+        printf '  frps         : TCP %s；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
+        printf '  端口映射     : TARGET 本机 TCP %s → VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
+        printf '  连接方式     : %s\n' "$(frp_mode_desc)"
         if [[ $FRP_MODE == stcp ]]; then
-            printf '  证书：%s 天\n' "$FRP_CERT_DAYS"
+            printf '  证书         : %s 天\n' "$FRP_CERT_DAYS"
         else
-            printf '  P2P 协议：%s；预建隧道：%s；证书：%s 天\n' "$FRP_PROTOCOL" "$(yn "$FRP_KEEP")" "$FRP_CERT_DAYS"
+            printf '  P2P 协议     : %s；预建隧道：%s；证书：%s 天\n' "${FRP_PROTOCOL^^}" "$(yn "$FRP_KEEP")" "$FRP_CERT_DAYS"
         fi
     fi
     if (( WANT_TS )); then
         sub 'Tailscale'
-        printf '  安装方式：%s；直连端口：UDP %s\n' "$ts_desc" "$TS_PORT"
-        printf '  登录：%s；tailnet 名称：%s；标签：%s\n' "$login_desc" "$TS_HOSTNAME" "$TS_TAG"
-        printf '  Peer Relay：%s；接受 DNS：%s；Tailscale SSH：%s\n' "$relay_desc" "$(yn "$TS_ACCEPT_DNS")" "$(yn "$TS_SSH")"
+        printf '  安装方式     : %s；直连端口：UDP %s\n' "$ts_desc" "$TS_PORT"
+        printf '  登录         : %s；tailnet 名称：%s；标签：%s\n' "$login_desc" "$TS_HOSTNAME" "$TS_TAG"
+        printf '  Peer Relay   : %s；接受 DNS：%s；Tailscale SSH：%s\n' "$relay_desc" "$(yn "$TS_ACCEPT_DNS")" "$(yn "$TS_SSH")"
     fi
     if (( WANT_DERP )); then
         sub 'DERP'
-        printf '  derper：本机编译；%s；Go 模块：%s；校验数据库 %s\n' "$go_desc" \
+        printf '  derper       : 本机编译；%s；Go 模块：%s；校验数据库 %s\n' "$go_desc" \
             "$( if [[ $GOPROXY_URL == direct ]]; then printf '不经代理（direct）'; else printf 'GOPROXY %s' "$GOPROXY_URL"; fi )" "$GO_SUMDB"
-        printf '  HTTPS：TCP %s；STUN：UDP %s；IPv6：%s；证书：%s 天\n' "$DERP_PORT" "$STUN_PORT" \
+        printf '  HTTPS        : TCP %s；STUN：UDP %s；IPv6：%s；证书：%s 天\n' "$DERP_PORT" "$STUN_PORT" \
             "$( if [[ $DERP_IPV6 == none ]]; then printf '不使用'; else printf '%s' "$DERP_IPV6"; fi )" "$DERP_CERT_DAYS"
-        printf '  RegionID %s / %s / %s；只用自建：%s\n' "$DERP_REGION_ID" "$DERP_REGION_CODE" "$DERP_REGION_NAME" "$(yn "$DERP_OMIT")"
+        printf '  DERP 区域    : %s / %s / %s；只用自建：%s\n' "$DERP_REGION_ID" "$DERP_REGION_CODE" "$DERP_REGION_NAME" "$(yn "$DERP_OMIT")"
     fi
-    printf '\n%s\n' "$LINE"
+    frame_close
+    printf '\n'
     firewall_text
-    printf '%s\n' "$LINE"
     detect_local_firewall
 }
 
@@ -2386,11 +2450,15 @@ stage_frp() {
         note "使用离线包 ${FRP_TGZ##*/}（未联网校验来源）"
     else
         FRP_VERSION=$(frp_latest_version)
-        while [[ ! $FRP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; do
-            warn '无法获取 frp 最新版本号（github.com 与 api.github.com 都无法访问）。'
-            ask FRP_VERSION 'frp 版本号（例如 0.72.0）' ''
-            FRP_VERSION=${FRP_VERSION#v}
-        done
+        if [[ ! $FRP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            warn '无法获取 frp 最新版本号（github.com 与 api.github.com 都无法访问），请手动输入。'
+            while :; do
+                ask FRP_VERSION 'frp 版本号（例如 0.72.0）' ''
+                FRP_VERSION=${FRP_VERSION#v}
+                if [[ $FRP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then break; fi
+                warn '格式应为 主版本.次版本.修订号，例如 0.72.0。'
+            done
+        fi
         note "frp 版本：$FRP_VERSION"
         asset="frp_${FRP_VERSION}_linux_${ARCH}.tar.gz"
         FRP_TGZ="$dir/$asset"
@@ -2544,7 +2612,7 @@ stage_derp() {
 
 stage_all() {
     PHASE='下载并校验安装包'
-    title '下载并校验安装包'
+    step '下载并校验安装包'
     if (( WANT_FRP )); then stage_frp; fi
     if (( WANT_TS )); then stage_tailscale; fi
     if (( WANT_DERP )); then stage_derp; fi
@@ -2555,7 +2623,7 @@ stage_all() {
 apply_hostname() {
     if (( ! CHANGE_HOST )); then return 0; fi
     PHASE='修改主机名'
-    title '修改主机名'
+    step '修改主机名'
     py hosts /etc/hosts "$WORK/hosts.new" "$NEW_HOST"
     # 通过原文件写入，保留 /etc/hosts 的权限与可能存在的挂载
     cat "$WORK/hosts.new" > /etc/hosts
@@ -2636,7 +2704,7 @@ ts_cache_deb() {
 install_tailscale() {
     local i
     PHASE='安装 Tailscale'
-    title '安装并登录 Tailscale'
+    step '安装并登录 Tailscale'
     case $TS_SRC in
         apt)
             install -m 644 "$WORK/ts/keyring.gpg" /usr/share/keyrings/tailscale-archive-keyring.gpg
@@ -2752,7 +2820,7 @@ derp_selfcheck() {
 install_derper() {
     local crt=/etc/derper/certs/$SERVER_IP.crt key=/etc/derper/certs/$SERVER_IP.key
     PHASE='安装 DERP 中继'
-    title '安装自建 DERP 中继'
+    step '安装自建 DERP 中继'
     ensure_system_user derper
     install -d -o root -g derper -m 750 /etc/derper /etc/derper/certs
     install -m 755 "$WORK/derp/derper" /usr/local/bin/derper
@@ -2823,7 +2891,7 @@ wait_tls() {
 
 install_frps() {
     PHASE='安装 frps'
-    title '安装 frp 服务端'
+    step '安装 frp 服务端'
     ensure_system_user frp
     install -d -o root -g frp -m 750 /etc/frp
     install -m 755 "$WORK/frp/bin/frps" /usr/local/bin/frps
@@ -2910,45 +2978,50 @@ write_summary_file() {
     {
         printf '部署摘要（%s）\n' "$(date '+%Y-%m-%d %H:%M:%S')"
         printf '==================================================\n'
-        printf '项目名称：%s\n' "$PROJECT"
-        printf '主机名：%s\n' "$NEW_HOST"
-        if [[ -n $SERVER_IP ]]; then printf '公网 IPv4：%s\n' "$SERVER_IP"; fi
+        printf '  项目名称     : %s\n' "$PROJECT"
+        printf '  主机名       : %s\n' "$NEW_HOST"
+        if [[ -n $SERVER_IP ]]; then printf '  公网 IPv4    : %s\n' "$SERVER_IP"; fi
         if (( DONE_FRP )); then
             printf '\n[frp %s] 服务状态：%s\n' "$FRP_VERSION" "$(svc_state frps.service)"
-            printf '  服务端口：%s:%s（TCP，TLS）\n' "$SERVER_IP" "$FRPS_PORT"
+            printf '  服务端口     : %s:%s（TCP，TLS）\n' "$SERVER_IP" "$FRPS_PORT"
             if (( FRP_WEB )); then
-                printf '  WebUI：https://%s:%s  用户名：%s  密码：%s\n' "$SERVER_IP" "$FRP_WEB_PORT" "$FRP_WEB_USER" "$FRP_WEB_PASSWORD"
-                printf '         证书由私有 CA 签发，浏览器会提示不受信任；可导入客户端包中的 ca.crt。\n'
+                printf '  WebUI        : https://%s:%s；用户名：%s；密码：%s\n' "$SERVER_IP" "$FRP_WEB_PORT" "$FRP_WEB_USER" "$FRP_WEB_PASSWORD"
+                printf '                 证书由私有 CA 签发，浏览器会提示不受信任；可导入客户端包中的 ca.crt。\n'
             fi
-            printf '  TARGET 共享本机 TCP %s；VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
-            printf '  连接方式：%s\n' "$(frp_mode_desc)"
-            printf '  客户端包：%s/%s（Windows / Linux）\n' "$EXPORT_ROOT" "$(client_zip_name)"
+            printf '  端口映射     : TARGET 本机 TCP %s → VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
+            printf '  连接方式     : %s\n' "$(frp_mode_desc)"
+            printf '  客户端包     : %s/%s（Windows / Linux）\n' "$EXPORT_ROOT" "$(client_zip_name)"
         fi
         if (( DONE_TS )); then
             printf '\n[Tailscale %s] 服务状态：%s\n' "$TS_INSTALLED_VER" "$(svc_state tailscaled.service)"
-            printf '  tailnet 名称：%s  Tailscale IP：%s  标签：%s\n' "$TS_HOSTNAME" "$TS_IP4" \
+            printf '  tailnet 名称 : %s；Tailscale IP：%s；标签：%s\n' "$TS_HOSTNAME" "$TS_IP4" \
                 "$( if (( TS_TAGGED )); then printf '%s' "$TS_TAG"; else printf '无（需在后台添加 %s）' "$TS_TAG"; fi )"
-            printf '  直连端口：UDP %s；Peer Relay：%s\n' "$TS_PORT" "$( if (( RELAY_ENABLE )); then printf 'UDP %s' "$RELAY_PORT"; else printf '未开启'; fi )"
-            if [[ -f $EXPORT_ROOT/tailscale-acl.json ]]; then printf '  ACL 策略文件：%s/tailscale-acl.json\n' "$EXPORT_ROOT"; fi
+            printf '  直连端口     : UDP %s；Peer Relay：%s\n' "$TS_PORT" "$( if (( RELAY_ENABLE )); then printf 'UDP %s' "$RELAY_PORT"; else printf '未开启'; fi )"
+            if [[ -f $EXPORT_ROOT/tailscale-acl.json ]]; then printf '  ACL 策略文件 : %s/tailscale-acl.json\n' "$EXPORT_ROOT"; fi
         fi
         if (( DONE_DERP )); then
             printf '\n[DERP] 服务状态：%s（运行身份：%s）\n' "$(svc_state derper.service)" "$DERP_USER"
-            printf '  HTTPS：%s:%s（TCP）  STUN：%s:%s（UDP）\n' "$SERVER_IP" "$DERP_PORT" "$SERVER_IP" "$STUN_PORT"
-            if [[ $DERP_IPV6 != none ]]; then printf '  IPv6：%s\n' "$DERP_IPV6"; fi
-            printf '  RegionID：%s  证书指纹：%s\n' "$DERP_REGION_ID" "$DERP_CERTNAME"
-            printf '  DERP 区域片段（多台 VPS 合并用）：%s/derp-region-%s.txt\n' "$EXPORT_ROOT" "$DERP_REGION_ID"
+            printf '  HTTPS        : %s:%s（TCP）；STUN：%s:%s（UDP）\n' "$SERVER_IP" "$DERP_PORT" "$SERVER_IP" "$STUN_PORT"
+            if [[ $DERP_IPV6 != none ]]; then printf '  IPv6         : %s\n' "$DERP_IPV6"; fi
+            printf '  RegionID     : %s；证书指纹：%s\n' "$DERP_REGION_ID" "$DERP_CERTNAME"
+            printf '  区域片段     : %s/derp-region-%s.txt（多台 VPS 合并 derpMap 用）\n' "$EXPORT_ROOT" "$DERP_REGION_ID"
+        fi
+        if (( ${#UFW_OPENED[@]} )); then
+            printf '\n  本机 UFW     : 已放行 %s' "${UFW_OPENED[0]}"
+            if (( ${#UFW_OPENED[@]} > 1 )); then printf '、%s' "${UFW_OPENED[@]:1}"; fi
+            printf '\n'
         fi
         if (( ${#pending[@]} )); then printf '\n尚未完成：%s\n' "${pending[*]}"; fi
         printf '\n'
         firewall_text
         printf '\n下一步：\n'
-        printf '  %d. 在主机商防火墙 / 安全组按上表放行入站端口（UDP 端口按 UDP 协议放行）。\n' "$((n++))"
+        printf '  %d. 在主机商防火墙 / 安全组按上表放行入站端口。\n' "$((n++))"
         printf '  %d. 用 scp / SFTP / WinSCP 下载 %s 中的文件。\n' "$((n++))" "$EXPORT_ROOT"
         if (( DONE_FRP )); then
             printf '  %d. frp：解压 %s，TARGET 目录放到被访问的电脑，VISITOR 目录放到访问的电脑：\n' "$((n++))" "$(client_zip_name)"
-            printf '       Windows：双击 run.bat（自动下载 frpc.exe，创建开机自启计划任务 %s / %s）\n' \
+            printf '       Windows : 双击 run.bat（自动下载 frpc.exe，创建开机自启计划任务 %s / %s）\n' \
                 "$(client_name TARGET task)" "$(client_name VISITOR task)"
-            printf '       Linux：sudo bash install.sh（自动下载 frpc，安装为服务 %s / %s）\n' \
+            printf '       Linux   : sudo bash install.sh（自动下载 frpc，安装为服务 %s / %s）\n' \
                 "$(client_name TARGET service)" "$(client_name VISITOR service)"
             printf '     详见各目录中的 使用说明.txt。\n'
         fi
@@ -3025,7 +3098,7 @@ self_test() {
         grep -qxF "BASES=(${GH_PREFIX}${gh} $gh)" "$d/install.sh" || die "自检异常：$r/install.sh 下载地址不正确。"
         grep -qF "amd64)  printf '%s' ${CLIENT_SHA[linux_amd64]} ;;" "$d/install.sh" || die "自检异常：$r/install.sh 缺少 SHA256。"
         grep -qF "$task" "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
-        grep -qF 'C:\frpc\test-proj' "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 中的 Windows 路径不正确。"
+        grep -qF "C:\\frpc\\test-proj-${r,,}" "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 中的 Windows 路径不正确。"
     done
     grep -qxF 'LOW_PORT=0' "$WORK/frp/stage/clients/VISITOR/install.sh" || die '自检异常：VISITOR 低端口标记不正确。'
     # 编码与换行：PowerShell 与说明文件为 UTF-8 BOM + CRLF；bat 为纯 ASCII + CRLF；install.sh 为 LF
@@ -3143,7 +3216,7 @@ main() {
 
     banner 'frp + Tailscale 一键部署'
 
-    title '准备工作'
+    step '准备工作'
     note "系统：${OS_NAME:-Debian} / $ARCH"
     update_sources
     ensure_base_deps
@@ -3172,18 +3245,21 @@ main() {
     apply_hostname
     if (( WANT_TS )); then
         install_tailscale
+        setup_ufw ts
         DONE_TS=1
         if (( ! WANT_DERP )); then export_acl; fi
         write_summary_file
     fi
     if (( WANT_DERP )); then
         install_derper
+        setup_ufw derp
         DONE_DERP=1
         export_acl
         write_summary_file
     fi
     if (( WANT_FRP )); then
         install_frps
+        setup_ufw frp
         DONE_FRP=1
         export_frp
         write_summary_file
@@ -3192,8 +3268,9 @@ main() {
     write_summary_file
 
     PHASE='完成'
-    banner '部署完成'
-    cat "$EXPORT_ROOT/部署摘要.txt"
+    frame_open '部署完成' "$GREEN$BOLD"
+    tail -n +3 "$EXPORT_ROOT/部署摘要.txt"
+    frame_close "$GREEN$BOLD"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
