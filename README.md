@@ -62,7 +62,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-tailsca
 | ICMP | — | 部署 DERP 时必须（入站与出站） |
 
 - 在服务商的云防火墙 / 安全组放行；UDP 端口按 UDP 协议放行；DERP 使用 IPv6 时同时放行 IPv6
-- 用 server-hardening 启用了 UFW 时，还需执行 `ufw allow 7500/tcp` 等（按上表逐个放行）
+- 本机 UFW 已启用时，脚本在各组件部署完成后自动放行对应端口（规则注释 `frp-tailscale-deploy:组件`）
 - TARGET 共享的端口（例如 3389）与 VISITOR 的 `127.0.0.1:9969` 都是客户端电脑的本机端口，无需放行
 
 ## 部署后
@@ -87,7 +87,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-tailsca
 
 - 安装脚本自动下载与服务端同版本的 frpc（部署时选择的下载来源优先，失败时改用 GitHub 官方），校验官方 SHA256，并设为开机自启
 - 名称：Windows 计划任务 `frpc-<项目名称>-target-autostart`（VISITOR 为 `-visitor-`），Linux 服务 `frpc-<项目名称>-target`
-- Windows 先把目录放到固定位置（如 `C:\frpc\<项目名称>`），安装后不要移动
+- Windows 先把目录放到固定位置（如 `C:\frpc\<项目名称>-target`），安装后不要移动
 - 客户端电脑无法联网时：把同版本的 `frpc.exe` / `frpc` 放入目录后再安装
 - 连接：在访问端连接 `127.0.0.1:9969`；远程桌面「计算机」填 `127.0.0.1:9969`
 
@@ -168,13 +168,15 @@ systemctl disable --now derper && rm -f /etc/systemd/system/derper.service /usr/
 
 Tailscale：先执行 `tailscale logout`，APT 方式安装时再执行 `apt-get purge -y tailscale`；然后在后台 Machines 页删除该 VPS，并从 `derpMap` 中删除其区域。
 
+UFW：`ufw status numbered` 查看注释为 `frp-tailscale-deploy:…` 的规则，用 `ufw delete <编号>` 逐条删除。
+
 frp 客户端：Windows 运行 `uninstall.bat`；Linux 执行 `sudo bash install.sh --uninstall`。
 
 ## 常见问题
 
 **Tailscale 登录失败（tags invalid or not permitted）**：策略中尚未定义 `tag:relay`，按「部署前：定义标签」添加后重试。
 
-**frp 客户端连不上**：确认云防火墙与 UFW 已放行 7500。Linux 用 `journalctl -u frpc-<项目名称>-target -f` 查看日志；Windows 可先运行 `uninstall.bat`，在目录中执行 `frpc.exe -c frpc.toml` 查看实时日志（出现 `login to server success` 即已连上服务器），排查后重新运行 `run.bat`。
+**frp 客户端连不上**：确认云防火墙已放行 7500（本机 UFW 由脚本放行，可用 `ufw status` 查看）。Linux 用 `journalctl -u frpc-<项目名称>-target -f` 查看日志；Windows 可先运行 `uninstall.bat`，在目录中执行 `frpc.exe -c frpc.toml` 查看实时日志（出现 `login to server success` 即已连上服务器），排查后重新运行 `run.bat`。
 
 **客户端下载 frpc 失败**：按提示重试；网络无法访问 GitHub 时，重新部署并选择加速来源，或手动把同版本 frpc 放入客户端目录。
 
