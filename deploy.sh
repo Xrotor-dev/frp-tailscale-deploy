@@ -15,7 +15,7 @@
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LOCK_FILE=/run/lock/deploy-frp-tailscale.lock
-# 本脚本添加的 UFW 规则带注释「frp-tailscale-deploy:组件」，重新部署时按它删除旧规则
+# 本脚本添加的 UFW 规则带注释「frp-tailscale-deploy:组件」，重新部署时按它删除后重新添加
 UFW_TAG=frp-tailscale-deploy
 TS_MIN_RELAY=1.86.0
 # 导出目录为 /root/<项目名称>；目录内的标记文件表示由本脚本创建，重新部署时可以覆盖
@@ -296,7 +296,7 @@ ufw_ports() {
     done
 }
 
-# ufw_remove_ours 组件：删除本脚本先前为该组件添加的 UFW 规则（按注释识别）
+# ufw_remove_ours 组件：删除本脚本为该组件添加的 UFW 规则（按注释识别）
 ufw_remove_ours() {
     local rule
     if ! command -v ufw >/dev/null 2>&1; then return 0; fi
@@ -305,7 +305,7 @@ ufw_remove_ours() {
     done < <(ufw show added 2>/dev/null | sed -nE "s/^ufw allow ([0-9]+\/(tcp|udp)) comment '${UFW_TAG}:$1'$/\1/p")
 }
 
-# setup_ufw 组件：UFW 已启用时放行该组件的端口；先删除以前的规则，端口变化后不留旧规则
+# setup_ufw 组件：UFW 已启用时放行该组件的端口；先删除该组件已有的规则，只保留本次的端口
 setup_ufw() {
     local p t="" proto
     if ! ufw_active; then return 0; fi
