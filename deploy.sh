@@ -3173,9 +3173,9 @@ PY_CHECK
     [[ $(printf '{"Self":{"Tags":["tag:relay"],"UserID":2},"User":{"1":{"LoginName":"owner@example.com"},"2":{"LoginName":"tagged-devices"}}}' \
         | py ts-self tag:relay) == $'1\nowner@example.com' ]] || die '自检异常：标签与登录账号识别不正确。'
 
-    printf '127.0.0.1 localhost\n127.0.1.1 oldhost alias\n::1 localhost ip6-localhost\n10.0.0.2 keep-me # custom\n' > "$WORK/hosts.in"
+    printf '127.0.0.1 localhost\n127.0.1.1 debian alias\n::1 localhost ip6-localhost\n10.0.0.2 keep-me # custom\n' > "$WORK/hosts.in"
     py hosts "$WORK/hosts.in" "$WORK/hosts.out" newhost
-    grep -q $'^127.0.1.1\tnewhost oldhost alias$' "$WORK/hosts.out" || die '自检异常：hosts 处理结果不正确。'
+    grep -q $'^127.0.1.1\tnewhost debian alias$' "$WORK/hosts.out" || die '自检异常：hosts 处理结果不正确。'
     grep -q '10.0.0.2 keep-me # custom' "$WORK/hosts.out" || die '自检异常：hosts 丢失了自定义条目。'
     ! py ipv4 10.0.0.1 || die '自检异常：私有地址被当成公网地址。'
     ! py ipv4 100.64.0.1 || die '自检异常：CGNAT 地址被当成公网地址。'
