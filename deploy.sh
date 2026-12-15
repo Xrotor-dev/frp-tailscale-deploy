@@ -1880,7 +1880,7 @@ label_clean() {
 
 label_valid() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,38}[A-Za-z0-9])?$ ]]; }
 
-# project_dir_free 名称 [上级目录]：<上级目录>/<名称>（默认 /root）不存在，或是本脚本先前创建的导出目录
+# project_dir_free 名称 [上级目录]：<上级目录>/<名称>（默认 /root）不存在，或是本脚本创建的导出目录
 project_dir_free() {
     local d=${2:-/root}/$1
     [[ ! -e $d && ! -L $d ]] || [[ -d $d && ! -L $d && -f $d/$EXPORT_MARK ]]
@@ -1905,7 +1905,7 @@ collect_project() {
         break
     done
     EXPORT_ROOT=/root/$PROJECT
-    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 已存在（先前部署），同名文件将被覆盖。"; fi
+    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 已存在，同名文件将被覆盖。"; fi
 }
 
 collect_hostname() {
