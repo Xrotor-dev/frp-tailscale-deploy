@@ -2945,8 +2945,6 @@ export_frp() {
     py zip-check "$tmp" "${need[@]}"
     chmod 600 "$tmp"
     mv -f -- "$tmp" "$out"
-    # 旧版本的客户端包名称；其中是旧密钥，删除以免误用
-    rm -f -- "$EXPORT_ROOT/frp-clients-$PROJECT.zip"
     ok "已导出：$out"
 }
 
