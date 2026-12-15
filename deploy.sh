@@ -2661,7 +2661,7 @@ ts_relay() {
     local v
     v=$(ts_installed_version)
     if (( ! RELAY_ENABLE )); then
-        # 重新部署时关闭先前开启的 Peer Relay（该设置由 tailscale set 保存，up --reset 不会清除）
+        # 未开启 Peer Relay：清空端口设置（tailscale set 的设置持久保存，up --reset 不会清除）
         if [[ -z $v ]] || ver_ge "$v" "$TS_MIN_RELAY"; then
             tailscale set --relay-server-port= >/dev/null 2>&1 || true
         fi
@@ -2676,7 +2676,7 @@ ts_relay() {
     if (( RELAY_STATIC )); then
         tailscale set "--relay-server-static-endpoints=$SERVER_IP:$RELAY_PORT" || die '设置 Peer Relay 静态地址失败。'
     else
-        # 清除先前部署可能设置的静态地址；旧版本没有该参数时忽略
+        # 不使用静态地址：清空该设置
         tailscale set --relay-server-static-endpoints= >/dev/null 2>&1 || true
     fi
     ok "Peer Relay 已开启：UDP $RELAY_PORT"
