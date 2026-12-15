@@ -811,8 +811,6 @@ $Sha256   = @{ 'amd64' = @SHA_AMD64@; 'arm64' = @SHA_ARM64@ }
 # 下载地址，依次尝试（部署时选择的来源在前，最后是 GitHub 官方）
 $Bases    = @(@BASES@)
 $Marker   = '由 deploy.sh 创建'
-# 旧版本使用的计划任务名称（末尾带 -autostart），安装或卸载时一并删除
-$LegacyName = $TaskName + '-autostart'
 
 function Wait-Close([int]$Code) {
     Write-Host ''
@@ -861,29 +859,17 @@ function Get-ExeVersion([string]$Path) {
     return $r.Output
 }
 
-# 删除本脚本创建的计划任务（含旧版本名称 $LegacyName），并结束由它们及从本目录启动的 frpc；
-# -Report 时逐个显示删除的任务（旧版本名称的任务总是显示）。返回是否找到计划任务
-function Remove-FrpcTask([switch]$Report) {
-    $found = $false
-    foreach ($name in @($TaskName, $LegacyName)) {
-        $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
-        if ($null -eq $old) { continue }
-        if ($old.Description -notlike ('*' + $Marker)) {
-            if ($name -eq $TaskName) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
-            continue
-        }
-        $oldExe = [string]$old.Actions[0].Execute
-        Stop-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
-        if ($oldExe) {
-            Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe } | Stop-Process -Force -ErrorAction SilentlyContinue
-        }
-        if ($Report -or $name -ne $TaskName) { Write-Host ('已删除计划任务：' + $name) -ForegroundColor Green }
-        $found = $true
+# 删除本脚本创建的计划任务，并结束从本目录启动的 frpc；返回是否找到计划任务
+function Remove-FrpcTask {
+    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+        if ($existing.Description -notlike ('*' + $Marker)) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
+        Stop-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
     }
     Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
-    return $found
+    return ($null -ne $existing)
 }
 
 # 下载 frpc.exe 到 frpc-new.exe，并校验 SHA256 与版本
@@ -983,7 +969,7 @@ function Install-Frpc {
     try { $r = Invoke-Quiet $candidate @('verify', '-c', 'frpc.toml') } finally { Pop-Location }
     if ($r.Code -ne 0) { throw ('frpc.toml 校验失败：' + $r.Output) }
 
-    # 替换旧的计划任务，并结束从本目录启动的残留 frpc 进程，避免同一配置重复运行
+    # 删除同名计划任务，并结束从本目录启动的 frpc，避免同一配置重复运行
     [void](Remove-FrpcTask)
     if ($candidate -ne $Exe) { Move-Item -LiteralPath $NewExe -Destination $Exe -Force }
 
@@ -1011,7 +997,9 @@ function Install-Frpc {
 }
 
 function Uninstall-Frpc {
-    if (-not (Remove-FrpcTask -Report)) {
+    if (Remove-FrpcTask) {
+        Write-Host ('已删除计划任务：' + $TaskName) -ForegroundColor Green
+    } else {
         Write-Host ('没有找到计划任务「' + $TaskName + '」。')
     }
     Write-Host '已结束从本目录启动的 frpc，现在可以删除本文件夹。'
@@ -3096,7 +3084,6 @@ self_test() {
         bash -n "$d/install.sh" || die "自检异常：$r/install.sh 语法错误。"
         name=$(client_name "$r")
         [[ $name == "frpc-test-proj-${r,,}" ]] || die "自检异常：$r 的计划任务 / 服务名称不正确。"
-        grep -qF "\$LegacyName = \$TaskName + '-autostart'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 缺少旧任务清理。"
         grep -qF "\$TaskName = '$name'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
         grep -qF "\$TaskDesc = 'frpc $r：项目 test-proj（" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务描述不正确。"
         grep -qF "\$Version  = '$FRP_VERSION'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 版本不正确。"
