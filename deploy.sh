@@ -811,6 +811,8 @@ $Sha256   = @{ 'amd64' = @SHA_AMD64@; 'arm64' = @SHA_ARM64@ }
 # 下载地址，依次尝试（部署时选择的来源在前，最后是 GitHub 官方）
 $Bases    = @(@BASES@)
 $Marker   = '由 deploy.sh 创建'
+# 旧版本使用的计划任务名称（末尾带 -autostart），安装或卸载时一并删除
+$LegacyName = $TaskName + '-autostart'
 
 function Wait-Close([int]$Code) {
     Write-Host ''
@@ -859,17 +861,29 @@ function Get-ExeVersion([string]$Path) {
     return $r.Output
 }
 
-# 删除本脚本创建的计划任务，并结束从本目录启动的 frpc；返回是否找到计划任务
-function Remove-FrpcTask {
-    $old = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
-    if ($null -ne $old) {
-        if ($old.Description -notlike ('*' + $Marker)) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
-        Stop-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
+# 删除本脚本创建的计划任务（含旧版本名称 $LegacyName），并结束由它们及从本目录启动的 frpc；
+# -Report 时逐个显示删除的任务（旧版本名称的任务总是显示）。返回是否找到计划任务
+function Remove-FrpcTask([switch]$Report) {
+    $found = $false
+    foreach ($name in @($TaskName, $LegacyName)) {
+        $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        if ($null -eq $old) { continue }
+        if ($old.Description -notlike ('*' + $Marker)) {
+            if ($name -eq $TaskName) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
+            continue
+        }
+        $oldExe = [string]$old.Actions[0].Execute
+        Stop-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
+        if ($oldExe) {
+            Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe } | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        if ($Report -or $name -ne $TaskName) { Write-Host ('已删除计划任务：' + $name) -ForegroundColor Green }
+        $found = $true
     }
     Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
-    return ($null -ne $old)
+    return $found
 }
 
 # 下载 frpc.exe 到 frpc-new.exe，并校验 SHA256 与版本
@@ -997,9 +1011,7 @@ function Install-Frpc {
 }
 
 function Uninstall-Frpc {
-    if (Remove-FrpcTask) {
-        Write-Host ('已删除计划任务：' + $TaskName) -ForegroundColor Green
-    } else {
+    if (-not (Remove-FrpcTask -Report)) {
         Write-Host ('没有找到计划任务「' + $TaskName + '」。')
     }
     Write-Host '已结束从本目录启动的 frpc，现在可以删除本文件夹。'
@@ -1175,10 +1187,9 @@ PROJECT_RE = r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,38}[A-Za-z0-9])?'
 CLIENT_SHA_KEYS = ('windows_amd64', 'windows_arm64', 'linux_amd64', 'linux_arm64', 'linux_arm_hf', 'linux_arm')
 
 
-def client_names(project, role):
-    """(Windows 计划任务名称, Linux 服务名称)；含角色，同一台电脑上 TARGET / VISITOR 可以并存"""
-    base = 'frpc-%s-%s' % (project, role.lower())
-    return base + '-autostart', base
+def client_name(project, role):
+    """客户端的 Windows 计划任务与 Linux 服务名称（两者相同）；含角色，同一台电脑上 TARGET / VISITOR 可以并存"""
+    return 'frpc-%s-%s' % (project, role.lower())
 
 
 def ps_str(s):
@@ -1194,7 +1205,7 @@ def fill(tpl, **vals):
 
 
 def client_doc(role, c, mode_text, has_exe):
-    task, service = client_names(c['project'], role)
+    name = client_name(c['project'], role)
     tp, vp, ver = c['target_port'], c['visitor_port'], c['version']
     if role == 'TARGET':
         head = ['frp 客户端 —— 被访问端（TARGET）', '=' * 46, '',
@@ -1216,14 +1227,14 @@ def client_doc(role, c, mode_text, has_exe):
         '1. 把整个文件夹放到固定位置，例如 C:\\frpc\\%s-%s（安装后不要移动或删除）。' % (c['project'], role.lower()),
         '2. 双击 run.bat，在授权窗口中选择「是」。脚本会：',
         '   - 下载 frpc.exe 并校验 SHA256（本目录已有同版本 frpc.exe 时跳过）；',
-        '   - 创建开机自启计划任务「%s」，以 LocalService 身份在后台运行。' % task,
+        '   - 创建开机自启计划任务「%s」，以 LocalService 身份在后台运行。' % name,
         '3. 移动文件夹或替换 frpc.toml / ca.crt 后，需重新运行 run.bat。',
         '卸载：双击 uninstall.bat，然后删除文件夹。',
         '',
         '【Linux（systemd）】',
         '1. 把整个文件夹复制到电脑上，在文件夹中执行：sudo bash install.sh',
-        '   frpc 安装到 /opt/%s，服务名称 %s.service。' % (service, service),
-        '2. 查看状态：systemctl status %s    查看日志：journalctl -u %s -f' % (service, service),
+        '   frpc 安装到 /opt/%s，服务名称 %s.service。' % (name, name),
+        '2. 查看状态：systemctl status %s    查看日志：journalctl -u %s -f' % (name, name),
         '卸载：sudo bash install.sh --uninstall',
         '',
         '注意事项：',
@@ -1381,13 +1392,13 @@ def build_frp(root, c):
     for role, body in (('TARGET', target), ('VISITOR', visitor)):
         d = root / 'clients' / role
         d.mkdir(parents=True, exist_ok=True)
-        task, service = client_names(project, role)
+        name = client_name(project, role)
         desc = 'frpc %s：项目 %s（%s:%d），由 deploy.sh 创建' % (role, project, ip, c['frps_port'])
-        ps1 = fill(INSTALL_PS1, TASK_NAME=ps_str(task), TASK_DESC=ps_str(desc), VERSION=ps_str(ver),
+        ps1 = fill(INSTALL_PS1, TASK_NAME=ps_str(name), TASK_DESC=ps_str(desc), VERSION=ps_str(ver),
                    SHA_AMD64=ps_str(sha['windows_amd64']), SHA_ARM64=ps_str(sha['windows_arm64']),
                    BASES=', '.join(ps_str(b) for b in c['bases']))
         low = role == 'VISITOR' and c['visitor_port'] < 1024
-        sh = fill(INSTALL_SH, ROLE=sq(role), VERSION=sq(ver), SERVICE=sq(service),
+        sh = fill(INSTALL_SH, ROLE=sq(role), VERSION=sq(ver), SERVICE=sq(name),
                   DESC=sq('frpc %s for %s (%s:%d) (deploy.sh)' % (role, project, ip, c['frps_port'])),
                   LOW_PORT=sq('1' if low else '0'), BASES=' '.join(sq(b) for b in c['bases']),
                   SHA_LINUX_AMD64=sq(sha['linux_amd64']), SHA_LINUX_ARM64=sq(sha['linux_arm64']),
@@ -1662,8 +1673,8 @@ def main():
                 names.add(n)
         print('1' if args[0] in tags else '0')
         print(names.pop() if len(names) == 1 else '')
-    elif cmd == 'client-names':
-        print(*client_names(args[0], args[1]), sep='\n')
+    elif cmd == 'client-name':
+        print(client_name(args[0], args[1]))
     elif cmd == 'hostname-valid':
         sys.exit(0 if re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', args[0]) else 1)
     elif cmd == 'stun-valid':
@@ -2393,14 +2404,10 @@ build_frp_files() {
         | py build-frp "$2"
 }
 
-# client_name TARGET|VISITOR task|service：客户端的 Windows 计划任务 / Linux 服务名称
-client_name() {
-    local n
-    n=$(py client-names "$PROJECT" "$1")
-    if [[ $2 == task ]]; then printf '%s' "${n%%$'\n'*}"; else printf '%s' "${n#*$'\n'}"; fi
-}
+# client_name TARGET|VISITOR：客户端的 Windows 计划任务与 Linux 服务名称（两者相同）
+client_name() { py client-name "$PROJECT" "$1"; }
 
-client_zip_name() { printf 'frp-clients-%s.zip' "$PROJECT"; }
+client_zip_name() { printf 'frpc-%s.zip' "$PROJECT"; }
 
 make_derp_cert() {
     local d=$1 crt key san
@@ -2950,6 +2957,8 @@ export_frp() {
     py zip-check "$tmp" "${need[@]}"
     chmod 600 "$tmp"
     mv -f -- "$tmp" "$out"
+    # 旧版本的客户端包名称；其中是旧密钥，删除以免误用
+    rm -f -- "$EXPORT_ROOT/frp-clients-$PROJECT.zip"
     ok "已导出：$out"
 }
 
@@ -3020,9 +3029,9 @@ write_summary_file() {
         if (( DONE_FRP )); then
             printf '  %d. frp：解压 %s，TARGET 目录放到被访问的电脑，VISITOR 目录放到访问的电脑：\n' "$((n++))" "$(client_zip_name)"
             printf '       Windows : 双击 run.bat（自动下载 frpc.exe，创建开机自启计划任务 %s / %s）\n' \
-                "$(client_name TARGET task)" "$(client_name VISITOR task)"
+                "$(client_name TARGET)" "$(client_name VISITOR)"
             printf '       Linux   : sudo bash install.sh（自动下载 frpc，安装为服务 %s / %s）\n' \
-                "$(client_name TARGET service)" "$(client_name VISITOR service)"
+                "$(client_name TARGET)" "$(client_name VISITOR)"
             printf '     详见各目录中的 使用说明.txt。\n'
         fi
         if (( DONE_TS && ! TS_TAGGED )); then
@@ -3050,7 +3059,7 @@ write_summary_file() {
 
 # ----------------------------------------------------------------- 自检 ----
 self_test() {
-    local r d a gh task service
+    local r d a gh name
     set -Eeuo pipefail
     umask 077
     command -v python3 >/dev/null 2>&1 || die '自检需要 python3（3.11 及以上）。'
@@ -3085,19 +3094,19 @@ self_test() {
             [[ -s $d/$f ]] || die "自检异常：缺少 $r/$f"
         done
         bash -n "$d/install.sh" || die "自检异常：$r/install.sh 语法错误。"
-        task=$(client_name "$r" task); service=$(client_name "$r" service)
-        [[ $task == "frpc-test-proj-${r,,}-autostart" && $service == "frpc-test-proj-${r,,}" ]] \
-            || die "自检异常：$r 的计划任务 / 服务名称不正确。"
-        grep -qF "\$TaskName = '$task'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
+        name=$(client_name "$r")
+        [[ $name == "frpc-test-proj-${r,,}" ]] || die "自检异常：$r 的计划任务 / 服务名称不正确。"
+        grep -qF "\$LegacyName = \$TaskName + '-autostart'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 缺少旧任务清理。"
+        grep -qF "\$TaskName = '$name'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
         grep -qF "\$TaskDesc = 'frpc $r：项目 test-proj（" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 计划任务描述不正确。"
         grep -qF "\$Version  = '$FRP_VERSION'" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 版本不正确。"
         grep -qF "'amd64' = '${CLIENT_SHA[windows_amd64]}'; 'arm64' = '${CLIENT_SHA[windows_arm64]}'" "$d/install-task.ps1" \
             || die "自检异常：$r/install-task.ps1 缺少 SHA256。"
         grep -qF "\$Bases    = @('${GH_PREFIX}${gh}', '$gh')" "$d/install-task.ps1" || die "自检异常：$r/install-task.ps1 下载地址不正确。"
-        grep -qxF "SERVICE=$service" "$d/install.sh" || die "自检异常：$r/install.sh 服务名称不正确。"
+        grep -qxF "SERVICE=$name" "$d/install.sh" || die "自检异常：$r/install.sh 服务名称不正确。"
         grep -qxF "BASES=(${GH_PREFIX}${gh} $gh)" "$d/install.sh" || die "自检异常：$r/install.sh 下载地址不正确。"
         grep -qF "amd64)  printf '%s' ${CLIENT_SHA[linux_amd64]} ;;" "$d/install.sh" || die "自检异常：$r/install.sh 缺少 SHA256。"
-        grep -qF "$task" "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
+        grep -qF "计划任务「$name」" "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
         grep -qF "C:\\frpc\\test-proj-${r,,}" "$d/使用说明.txt" || die "自检异常：$r/使用说明.txt 中的 Windows 路径不正确。"
     done
     grep -qxF 'LOW_PORT=0' "$WORK/frp/stage/clients/VISITOR/install.sh" || die '自检异常：VISITOR 低端口标记不正确。'
@@ -3123,7 +3132,7 @@ PY_CHECK
     py zip-check "$WORK/clients.zip" TARGET/install.sh VISITOR/install.sh TARGET/install-task.ps1 VISITOR/使用说明.txt
     python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); sys.exit(0 if (z.getinfo("TARGET/install.sh").external_attr >> 16) & 0o111 else 1)' \
         "$WORK/clients.zip" || die '自检异常：ZIP 中的 install.sh 没有执行权限。'
-    [[ $(client_zip_name) == frp-clients-test-proj.zip ]] || die '自检异常：客户端包文件名不正确。'
+    [[ $(client_zip_name) == frpc-test-proj.zip ]] || die '自检异常：客户端包文件名不正确。'
 
     # 下载地址：所选来源在前，GitHub 官方兜底
     FRP_DL=github; GH_PREFIX=''
