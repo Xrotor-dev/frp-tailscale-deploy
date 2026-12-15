@@ -71,14 +71,14 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-tailsca
 
 | 文件 | 内容 |
 |------|------|
-| `frp-clients-<项目名称>.zip` | `TARGET/`、`VISITOR/` 两个客户端目录（Windows / Linux 通用） |
+| `frpc-<项目名称>.zip` | `TARGET/`、`VISITOR/` 两个客户端目录（Windows / Linux 通用） |
 | `tailscale-acl.json` | 完整的 tailnet 策略 |
 | `derp-region-<RegionID>.txt` | 本机的 DERP 区域片段，多台 VPS 合并用 |
 | `部署摘要.txt` | 服务状态、地址、WebUI 账号密码、放行清单、后续步骤 |
 
 ### frp 客户端
 
-解压 `frp-clients-<项目名称>.zip`，`TARGET` 目录放到被访问的电脑，`VISITOR` 目录放到访问的电脑：
+解压 `frpc-<项目名称>.zip`，`TARGET` 目录放到被访问的电脑，`VISITOR` 目录放到访问的电脑：
 
 | 系统 | 安装 | 卸载 |
 |------|------|------|
@@ -86,7 +86,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-tailsca
 | Linux（systemd） | `sudo bash install.sh` | `sudo bash install.sh --uninstall` |
 
 - 安装脚本自动下载与服务端同版本的 frpc（部署时选择的下载来源优先，失败时改用 GitHub 官方），校验官方 SHA256，并设为开机自启
-- 名称：Windows 计划任务 `frpc-<项目名称>-target-autostart`（VISITOR 为 `-visitor-`），Linux 服务 `frpc-<项目名称>-target`
+- 名称：Windows 计划任务与 Linux 服务都名为 `frpc-<项目名称>-target`（VISITOR 为 `-visitor`）；旧版本客户端包创建的计划任务（末尾带 `-autostart`）会在安装或卸载时自动删除
 - Windows 先把目录放到固定位置（如 `C:\frpc\<项目名称>-target`），安装后不要移动
 - 客户端电脑无法联网时：把同版本的 `frpc.exe` / `frpc` 放入目录后再安装
 - 连接：在访问端连接 `127.0.0.1:9969`；远程桌面「计算机」填 `127.0.0.1:9969`
